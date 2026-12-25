@@ -7,6 +7,7 @@
 mod asset;
 mod cluster;
 mod engine;
+mod export;
 mod import;
 mod metadata;
 pub mod preview;
@@ -28,11 +29,14 @@ pub use cluster::{
     cluster_ranges, looks_alike,
 };
 pub use engine::{Engine, EngineConfig, ImportHandle, IngestEvent, LoadEvent, upload_blocking};
+pub use export::{DiskSpace, ExportOptions, disk_space, encode_export, write_new_file};
 pub use import::{
     DateFolders, DuplicateKey, ExtensionCase, ImportHistory, ImportOptions, ImportPlan,
     NameTemplate, Organize, PlannedFile, Selection, plan_import, planned_relative,
 };
-pub use metadata::{enrich_assets, get_embedded_preview_location, read_embedded_preview};
+pub use metadata::{
+    enrich_assets, get_embedded_preview_location, read_embedded_preview, read_orientation,
+};
 pub use replicate::{
     CardGate, CardPermit, CopyEngine, DEFAULT_READ_CHUNK, DRIVE_ROOT_FOLDER, DriveConfig,
     DriveCredentials, DriveTarget, FileInfo, ImportQueue, LocalTarget, ReplicaLocation,
@@ -40,11 +44,13 @@ pub use replicate::{
     UploadFile, VerifiedReplica, drive_login,
 };
 pub use route::{Target, TargetKind};
-pub use scan::{Collision, FileMeta, ScanOptions, ScanResponse, scan_source, scan_source_dir};
+pub use scan::{
+    Collision, FileMeta, ScanOptions, ScanResponse, scan_files, scan_source, scan_source_dir,
+};
 pub use sweep::{
     RemovalPlan, SweepPlan, SweepReport, execute_removal, execute_sweep, plan_removal, plan_sweep,
 };
 pub use triage::{
-    SidecarOutcome, TriageKey, TriageRecord, TriageStore, is_own_sidecar, sidecar_path,
-    write_sidecar,
+    SidecarOutcome, TriageKey, TriageRecord, TriageStore, is_own_sidecar, read_sidecar,
+    sidecar_path, write_sidecar,
 };

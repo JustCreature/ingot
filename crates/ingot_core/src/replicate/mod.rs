@@ -13,6 +13,7 @@ pub use drive::{DRIVE_ROOT_FOLDER, DriveConfig, DriveTarget};
 pub use drive_auth::{DriveCredentials, drive_login};
 pub use gate::{CardGate, CardPermit};
 pub use local::LocalTarget;
+pub(crate) use local::publish_no_replace;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},

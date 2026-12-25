@@ -1,9 +1,12 @@
 //! The desktop app: library grid, loupe, culling, develop and import.
 
 mod app;
+mod export;
 mod images;
 mod imports;
 mod library;
+mod menu;
+mod settings;
 
 use std::path::PathBuf;
 
@@ -15,6 +18,7 @@ pub struct AppPaths {
     pub triage: PathBuf,
     pub history: PathBuf,
     pub imports: PathBuf,
+    pub settings: PathBuf,
     pub gdrive: PathBuf,
 }
 
@@ -32,7 +36,12 @@ pub fn run(
     eframe::run_native(
         "Ingot",
         options,
-        Box::new(move |creation| Ok(Box::new(IngotApp::new(&creation.egui_ctx, paths, folder)))),
+        Box::new(move |creation| {
+            if !menu::quit_through_the_window() {
+                eprintln!("no Quit menu item found, so Cmd+Q won't ask first");
+            }
+            Ok(Box::new(IngotApp::new(&creation.egui_ctx, paths, folder)))
+        }),
     )
     .map_err(|err| format!("could not open the app window: {err}").into())
 }

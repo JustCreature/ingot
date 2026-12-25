@@ -15,7 +15,10 @@ A fast RAW + JPEG photo importer and culling app, written in Rust. Choose where 
 - **Verified copies.** Every file is read from the card once, written to a temp file, checked by hash, and only then given its real name. An existing file is never overwritten.
 - **Import options like Lightroom's.** Into a subfolder; one folder, original folders or by date; rename templates; duplicate skipping; second copies; filters; dry run.
 - **Google Drive backup.** Uploads wait for Finalize and send only what you kept, using the local copy, because Ingot never deletes from Drive. It only ever works inside its own `__ingot_backups` folder.
-- **RAW develop.** A scene-referred pipeline ported from [darktable](https://github.com/darktable-org/darktable), with Lightroom-style sliders.
+- **RAW develop.** A scene-referred pipeline ported from [darktable](https://github.com/darktable-org/darktable), with Lightroom-style sliders. Copy the settings of one photo and paste them onto a whole selection.
+- **Export.** One photo, the selection or all picks, as JPEGs at the size and quality you choose. Camera and lens details are kept, location is left out, and an existing file is never replaced.
+- **Undo.** `Cmd+Z` takes back any flag, rating or develop change, however many photos it touched.
+- **Come back later.** Click an earlier import to open it again with its picks, ratings and edits. Or open any folder just to look: nothing is copied, and nothing is written there.
 - **Safe removal.** A copy only goes with proof that this import wrote it, only if it is unchanged, and only to the Trash. Files that were already there, and the source, are never touched.
 
 ## Install
@@ -46,10 +49,12 @@ Press `/` in the app to see the shortcuts.
 | Arrow keys, `Home`, `End` | Move |
 | `G` / `L` / `E` or `Enter` / `D` | Grid / clusters / loupe / develop |
 | `N` | Compare the selection |
-| `Cmd`-click, `Shift`-click, `Cmd+A` | Select several; flags and ratings apply to all |
-| `Z` | Zoom to 1:1 |
+| `Cmd`-click, `Shift`-click, `Shift` + arrows, `Cmd+A` | Select several; flags and ratings apply to all |
+| `Cmd+Z` / `Cmd+Shift+Z` | Undo / redo |
+| `Z` or double-click | Zoom to 1:1 |
 | `\` | Before and after |
 | `Cmd+Shift+C` / `Cmd+Shift+V` | Copy / paste develop settings |
+| `Cmd+Shift+E` | Export |
 | `Cmd+Shift+I` | New import |
 | `Tab` / `Esc` | Hide panels / back |
 
@@ -76,7 +81,9 @@ Use `cargo run --release --` in place of `ingot` when running from the repo. `in
 - **Videos** are skipped. The app and command line show how many files were left out.
 - **Not built yet:** highlight reconstruction, denoise, lens correction, color balance, tone curve, HSL, crop, presets, collections and a catalog.
 - **Develop look:** demosaic, tone curve and sharpening are darktable ports. Highlights, shadows, whites, blacks, saturation and vibrance are simpler versions of Ingot's own.
-- **Sidecars** are written beside copies but aren't read back; ratings are restored from Ingot's own store. A sidecar from another program is left alone.
+- **Sidecars** are written beside copies. When you open an earlier import or a folder, Ingot's own store comes first, and a sidecar fills in for photos it has no record of. A sidecar from another program is read but never changed.
+- **Finalize before you quit.** Ratings are always kept, but only the session that made the copies can take back the ones you didn't pick.
+- **Develop** shows the whole photo only. 1:1 works in the loupe, on the camera's own JPEG.
 
 ## Development
 

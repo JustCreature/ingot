@@ -48,6 +48,7 @@ fn run_ui(folder: Option<std::path::PathBuf>) -> AppResult {
             triage: cli::triage_path().ok_or("no app data folder on this system")?,
             history: cli::history_path().ok_or("no app data folder on this system")?,
             imports: cli::imports_path().ok_or("no app data folder on this system")?,
+            settings: cli::settings_path().ok_or("no app data folder on this system")?,
             gdrive: cli::gdrive_credentials_path().ok_or("no app data folder on this system")?,
         },
         folder,
@@ -84,21 +85,26 @@ fn run_gdrive_login() -> AppResult {
 fn run_develop(args: DevelopArgs) -> AppResult {
     let started = Instant::now();
     let image = ingot_develop::develop_file(&args.raw, &args.params)?;
-    let jpeg = ingot_core::preview::compress(turbojpeg::Image {
-        pixels: image.rgb,
-        width: image.width,
-        pitch: image.width * 3,
-        height: image.height,
-        format: turbojpeg::PixelFormat::RGB,
-    })?;
+    let (width, height) = (image.width, image.height);
+    let jpeg = ingot_core::encode_export(
+        turbojpeg::Image {
+            pixels: image.rgb,
+            width,
+            pitch: width * 3,
+            height,
+            format: turbojpeg::PixelFormat::RGB,
+        },
+        &args.raw,
+        ingot_core::ExportOptions::default(),
+    )?;
     let mut file = std::fs::File::create_new(&args.output)
         .map_err(|err| format!("could not create {}: {err}", args.output.display()))?;
     std::io::Write::write_all(&mut file, &jpeg)?;
     println!(
         "{}: {}x{} in {:.2?}",
         args.output.display(),
-        image.width,
-        image.height,
+        width,
+        height,
         started.elapsed()
     );
     Ok(ExitCode::SUCCESS)

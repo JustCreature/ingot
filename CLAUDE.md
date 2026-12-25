@@ -41,8 +41,11 @@ src/
     mod.rs               window setup, AppPaths
     app.rs               everything drawn, and the background work it starts
     library.rs           culling logic and the key map; no drawing, so testable
-    images.rs            JPEG decoding off the UI thread, LRU texture cache
-    imports.rs           the named import list in the left panel, persisted
+    images.rs            JPEG decoding off the UI thread, newest first; textures by byte budget
+    imports.rs           the named import list in the left panel, and each import's files
+    export.rs            export window state, and the work for one photo
+    settings.rs          remembered choices, typed folder paths
+    menu.rs              macOS: routes Quit through the window, so it can ask first
 crates/ingot_core/       engine library, no UI dependencies
   src/
     engine.rs            Engine: scan, start_session, start_loading (ordered stages), read_full_jpeg
@@ -53,6 +56,7 @@ crates/ingot_core/       engine library, no UI dependencies
     import.rs            ImportOptions, rename templates, plan_import, planned_relative, ImportHistory
     cluster.rs           Fingerprint (pHash + color grid), looks_alike, cluster_ranges
     triage.rs            TriageStore (append-only JSONL), XMP sidecars
+    export.rs            JPEG encoding with EXIF, write_new_file, disk_space
     sweep.rs             plan_sweep, plan_removal and their execute_*: copies to the Trash, proof-gated
     route.rs             Target configuration
     replicate/
@@ -85,7 +89,7 @@ docs/
 ```sh
 cargo run --release                     # the app
 cargo run --release -- import --help    # (or `help`) the command line
-cargo test --workspace                  # the develop tests take about a minute in debug
+cargo test --workspace                  # ingot_develop and rawler are optimized even here
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 INGOT_SHOTS=<dir> cargo test --bin ingot render_views -- --ignored   # render each view to PNG
@@ -114,6 +118,7 @@ Mistakes actually made on this project, and what they taught. Add to this list w
 - Buffer slots released on channel send were counted on top of the channel's own capacity, so more files sat in RAM than documented. A test that counts reads against the stated bound caught it. Test limits, don't just state them.
 - Spawning a store task per message drains the channel into tasks queued on a semaphore, each holding a file. That removes both backpressure and the RAM bound. Cap in-flight tasks before spawning.
 - `Engine::scan` once held the write lock through 14 s of card I/O. Build outside the lock, then swap.
+- Even a 150-byte append can block: ratings were written to `triage.jsonl` on the UI thread, and right after an import each key took about 20 ms, nearly all of it inside `write`. The same write on an idle disk took 0.09 ms, so only a profile showed it. `TriageWriter` saves from its own thread, and finishes when the library is dropped.
 - Saving and syncing a sidecar on every slider tick would stall a drag. Render on every tick and save on release.
 - Two source files can route to one name. Claims must *wait*, not skip to the next name, or a re-run writes duplicates of itself.
 - Hash on one thread: a parallel hash takes CPU from preview generation and gains nothing against a slow disk.
@@ -125,6 +130,9 @@ Mistakes actually made on this project, and what they taught. Add to this list w
 - `rtk` filters test output, and can hide failures and counts. Use `rtk proxy cargo test` when the result matters.
 - `tail` on `cargo add` hid a failed add. Check the manifest afterwards. Feature names also change between versions (`rustls-tls` became `rustls`, and `query` and `form` became features in reqwest 0.13).
 - Python `str.replace` edits silently do nothing once `cargo fmt` has reflowed the code. `assert old in s` first.
+- To prove a regression test works, switch its fix off and watch it fail. `cargo fmt` can reflow the line a script looks for, so check that the change was really made.
+- `cargo test --bin ingot` and `cargo test --workspace` pick different dependency features, so switching between them rebuilds everything. Build once with `--workspace --no-run`, then run the binaries in `target/debug/deps`, several at a time.
+- Two checkouts of this repo sharing one `CARGO_TARGET_DIR` write the same file names, so a before-and-after comparison nearly ran the old code twice. Give each its own folder; `cp -cR` clones one at once.
 - A fake `HOME` breaks rustup. Build first, then set `HOME` only for the built binary.
 - Unpinned `stable` in CI got a newer clippy than local, and a lint from inside the `async_trait` macro failed the first PR run. `rust-toolchain.toml` pins one version for both; bump it in its own PR.
 - A local pass doesn't prove CI passes: only trust the green run on the PR.
@@ -148,7 +156,18 @@ Mistakes actually made on this project, and what they taught. Add to this list w
 - A photo's date, identity and destination must not change as information arrives. Headers come later than the listing, so they all use the file date, and EXIF is only displayed.
 - History written at the end of a run would lose everything if a long session crashed. Write it per file.
 
+**State that outlives its photos**
+- Images, edits and results were found by path. A second card has *different photos at the same paths*, so it showed the first card's pictures. `IngotApp::open` clears everything, and every background result carries the number of the folder it belongs to (`Outbox`). Anything new kept per photo has to be reset there.
+- Actions followed the selection even after the focus moved off it, so `X` could reject photos that weren't on screen, and in Compare it rejected every photo at once. What a key acts on must be what the user is looking at: `Library::action_targets` is the only place that decides.
+- A failed load that clears its "loading" mark is asked for again on the next frame, forever. Remember failures too.
+- One thread per request means a held arrow key starts a RAW decode per photo. Use `Latest`: one job, the newest wins.
+- A cache limit counted in items is not a memory limit. 400 textures was 280 MB of thumbnails or 4 GB of previews.
+
 **UI (egui)**
+- Tab moves egui's own focus to a button, and `egui_wants_keyboard_input` is true for *any* focused widget. Tab hides the panels here, so one press used to stop every culling key. See `drop_tab_focus`.
+- A `right_to_left` layout mirrors what is inside it. The stars in Compare ran backwards, and clicking the first gave five.
+- Put a panel's main purpose first. The develop sliders were below the fold, under details nobody opens Develop for. Only the PNG showed it.
+- macOS ends the process on Cmd+Q without a close request, so a "still copying" question in the window is never asked. `menu.rs` handles it.
 - A long label in a central panel can widen it over a side panel, which then looks clipped. Truncate. Only the rendered PNG showed this.
 - The test harness fails on unlabelled inputs. Use `.labelled_by(label.id)`; screen readers need it too.
 - The default font has no `★`, `⌘`, `←` or `⚠`. In the real app these become boxes; the test harness panics on them, which is how it was found. Draw shapes or use words.
@@ -197,9 +216,15 @@ These are deliberate design decisions, not suggestions. Preserve them in any imp
 
 ## Status
 
-**Current state (2026-10-30):** the app works end to end: import, cull, cluster, develop, trash rejected copies. Phases 3, 4 and 5 are built apart from what "Not built" lists. The owner tested the first app build; the import-first flow and clusters are that feedback, and await a second test.
+**Current state (2026-12-25):** the app works end to end: import, cull, cluster, develop, export, reopen, trash rejected copies. Phases 3, 4 and 5 are built apart from what "Not built" lists. The owner tested the first app build; the import-first flow and clusters are that feedback, and await a second test, as does the review that followed (reopening, undo, export, checks before copying).
 
-**Import flow (`src/ui/app.rs`, `ImportQueue`, `Engine::start_session`, `sweep.rs`):** launchpad (name, destination, options, then source). Choosing the source lists the folder, then starts copy, header reads and previews together, and opens the grid. Selection is the Pick flag, so nothing is selected by default; Reject takes unread files off the live `ImportQueue`, as the design's "held". Finalize confirms with the removal list, closes the queue, then in the background flushes sidecars, trashes unchosen copies (`plan_removal`, `execute_removal`), uploads kept files to Drive (`upload_blocking`), and writes the history for what was kept. Nothing reaches the history until then, so re-importing after a crash finds identical files already there, which then won't be removed. Imports and their names persist in `imports.json`; past ones are listed but can't be opened yet. Measured on 10,000 files on the internal SSD: listing 77 ms, planning 23 ms (`bench_cluster`).
+**Import flow (`src/ui/app.rs`, `ImportQueue`, `Engine::start_session`, `sweep.rs`):** launchpad (name, destination, options, then source). Choosing the source lists the folder, then starts copy, header reads and previews together, and opens the grid. Selection is the Pick flag, so nothing is selected by default; Reject takes unread files off the live `ImportQueue`, as the design's "held". Finalize confirms with the removal list, closes the queue, then in the background flushes sidecars, trashes unchosen copies (`plan_removal`, `execute_removal`), uploads kept files to Drive (`upload_blocking`), and writes the history for what was kept. Nothing reaches the history until then, so re-importing after a crash finds identical files already there, which then won't be removed. Imports and their names persist in `imports.json`, and the files of each in `imports/<id>.jsonl`, written as copies land and settled at Finalize. Measured on 10,000 files on the internal SSD: listing 77 ms, planning 23 ms (`bench_cluster`).
+
+**Opening without importing (2026-12-25, `Listing`, `Browse`):** clicking an earlier import opens its files with no session, so there is no queue, no Finalize and no removal; ratings go to sidecars beside those copies. An import from before file lists were kept opens its whole folder instead, and writes nothing there, since the folder may hold photos Ingot didn't copy. "Open a folder" does the same for any folder and never writes there. Decisions come from `triage.jsonl`, then from a sidecar, which covers photos renamed on import. **Open question for the owner:** an import closed before Finalize can't take copies back later, because the `VerifiedReplica` proofs live in memory. Saving them would widen the removal rule, so it needs a yes first.
+
+**Before copying (2026-12-25, `check_import`, `space_problem`):** refuses a destination on the source or anywhere on its card, a second copy to the same folder, a relative path, an empty folder, and a disk without room. Only the last can be overruled, by choosing the source again.
+
+**Undo (2026-12-25, `Library::set_records`):** the one place decisions change. It saves a batch in one write and records what to take back. Undo also puts photos back on the copy queue.
 
 **Clusters (`cluster.rs`, `View::Clusters`, key `L`):** fingerprints come from the header thumbnail, replaced by the grid thumbnail when it arrives, so clustering adds no card read. Groups break between neighbors in capture order where color or structure differ by more than sensitivity allows, or the gap exceeds 30 minutes. Limits only tighten as sensitivity rises, so groups only split. Measured (`bench_cluster`, i7-1068NG7): 1.2 ms per 512 px fingerprint, 0.34 ms to regroup 10,000 photos. The thresholds were tuned on synthetic bursts and 3 real photos only, so expect to retune them on a real shoot.
 
@@ -217,9 +242,9 @@ These are deliberate design decisions, not suggestions. Preserve them in any imp
 
 **App (`src/ui/`, 2026-10-30):** `cargo run --release` opens it. Grid, loupe with 1:1, develop with Lightroom-style sliders, import dialog, trash sweep, Lightroom hotkeys (`/` lists them). `INGOT_SHOTS=<dir> cargo test --bin ingot render_views -- --ignored` renders each view to PNG, the import screen and clusters included. Sidecars are written beside copies only, never on the source; decisions live in `triage.jsonl` in the app data folder.
 
-**Design differences left:** grid thumbnails fit rather than crop (deliberate, a culler needs the whole frame); no icons on buttons and rows, no icon rail or sidebar layouts, no toggle switches, no shimmer placeholders; system fonts rather than Hanken Grotesk and JetBrains Mono; past imports can't be opened; the source column has no device details; Develop is an added view.
+**Design differences left:** grid thumbnails fit rather than crop (deliberate, a culler needs the whole frame); no icons on buttons and rows, no icon rail or sidebar layouts, no toggle switches, no shimmer placeholders; system fonts rather than Hanken Grotesk and JetBrains Mono; no "All Imports" view; the source column has no device details; Develop is an added view.
 
-**Not built:** highlight reconstruction, denoise, lens correction, color balance, tone curve, HSL, crop, X-Trans and linear DNG develop, video import, saved presets, collections, catalog. Sidecars aren't read back on open. Untested for real: card imports, Google Drive, RAW formats other than CR2. Highlights, shadows, levels, saturation and vibrance are Ingot's own simple versions, not darktable ports.
+**Not built:** highlight reconstruction, denoise, lens correction, color balance, tone curve, HSL, crop, X-Trans and linear DNG develop, video import, saved presets, collections, catalog, 1:1 in Develop, developing JPEGs. Untested for real: card imports, Google Drive, RAW formats other than CR2. Highlights, shadows, levels, saturation and vibrance are Ingot's own simple versions, not darktable ports.
 
 **Phase-2 step-4 measured numbers (879-asset Canon card, 8 cores):** scan+enrich cold 14.4 s (61 fps) / warm 0.07 s; ingest cold **154 s (6 fps)** / warm **~26 s (33 fps)**; read-only cold **2≈8 threads ≈ 158 s ≈ 20 MB/s**. **Read-bound on card** (cold≫warm 6×, cold-ingest≈cold-read, 2≈8). Card ceiling is device-fixed; concurrency can't beat it → cap `card_read_permits` 1–2 (frees CPU threads, zero throughput cost). Only cold lever = fewer bytes (embedded-for-pairs ✓). On SSD/NVMe → flips CPU-bound (~33 fps). Streaming = time-to-interaction ~14 s, not 154 s.
 

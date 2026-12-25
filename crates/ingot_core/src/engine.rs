@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::asset::{AssetKey, ExifAssetData, ImageProcessingError};
@@ -18,7 +18,7 @@ use crate::replicate::{
     CardGate, CopyEngine, DEFAULT_READ_CHUNK, ImportQueue, ReplicationEvent, ReplicationFailure,
     ReplicationReport, ReplicationTarget, TargetId, UploadFile, upload_copies,
 };
-use crate::scan::{ScanOptions, ScanResponse, scan_source};
+use crate::scan::{ScanOptions, ScanResponse, scan_files, scan_source};
 use crate::{FileKind, PreviewStrip, enrich_assets, read_embedded_preview};
 
 /// Tunable engine policy. Construct via `..Default::default()` and override what
@@ -100,6 +100,7 @@ pub struct Engine {
     config: EngineConfig,
     pub scan_response: Arc<RwLock<ScanResponse>>,
     card: Arc<CardGate>,
+    stop_loading: Arc<AtomicBool>,
 }
 
 /// A running import. It carries on in the background whether or not anyone reads
@@ -136,6 +137,7 @@ impl Engine {
         Engine {
             card,
             config,
+            stop_loading: Arc::new(AtomicBool::new(false)),
             scan_response: Arc::new(RwLock::new(ScanResponse {
                 assets: HashMap::new(),
                 collisions: vec![],
@@ -199,6 +201,17 @@ impl Engine {
     /// before the photographer has chosen where the copies go.
     pub fn scan_names(&mut self, source: &Path, options: &ScanOptions) {
         *self.scan_response.write().unwrap() = scan_source(source, options);
+    }
+
+    /// Like [`Engine::scan_names`], for a list of files rather than a folder.
+    pub fn scan_file_list(&mut self, files: &[PathBuf]) {
+        *self.scan_response.write().unwrap() = scan_files(files);
+    }
+
+    /// Ends header and preview loading after the photo in hand. For when another
+    /// folder opens: without this the old one keeps reading its card to the end.
+    pub fn stop_loading(&self) {
+        self.stop_loading.store(true, Ordering::Relaxed);
     }
 
     /// Starts copying `plan` in the background and returns at once. Holds no lock
@@ -367,6 +380,7 @@ impl Engine {
             card: Arc::clone(&self.card),
             order,
             focus,
+            stop: Arc::clone(&self.stop_loading),
             read_threads: self.config.card_read_permits.max(1),
             cpu_threads: self.config.cpu_threads.max(1),
         }
@@ -429,15 +443,23 @@ struct Loader {
     card: Arc<CardGate>,
     order: Vec<AssetKey>,
     focus: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
     read_threads: usize,
     cpu_threads: usize,
 }
 
 impl Loader {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
     /// Stage 1: one small read per photo, so one reader in order is all it needs.
     fn headers(&self, mut on_each: impl FnMut(AssetKey, &ExifAssetData)) {
         let mut work = OrderedWork::new(self.order.len());
         while let Some((_, position)) = work.next(self.focus.load(Ordering::Relaxed)) {
+            if self.stopped() {
+                return;
+            }
             let key = &self.order[position];
             let path = {
                 let scan = self.store.read().unwrap();
@@ -473,6 +495,9 @@ impl Loader {
                 let work = &work;
                 scope.spawn(move || {
                     loop {
+                        if self.stopped() {
+                            return;
+                        }
                         let focus = self.focus.load(Ordering::Relaxed);
                         let Some((sequence, position)) =
                             work.lock().unwrap_or_else(|e| e.into_inner()).next(focus)

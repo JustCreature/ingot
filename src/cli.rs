@@ -73,6 +73,10 @@ pub fn imports_path() -> Option<PathBuf> {
     Some(dirs::data_dir()?.join("ingot").join("imports.json"))
 }
 
+pub fn settings_path() -> Option<PathBuf> {
+    Some(dirs::data_dir()?.join("ingot").join("settings.json"))
+}
+
 pub fn triage_path() -> Option<PathBuf> {
     Some(dirs::data_dir()?.join("ingot").join("triage.jsonl"))
 }

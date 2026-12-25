@@ -56,88 +56,102 @@ pub fn scan_source_dir(source: &Path) -> ScanResponse {
     scan_source(source, &ScanOptions::default())
 }
 
+impl ScanResponse {
+    fn empty() -> Self {
+        ScanResponse {
+            assets: HashMap::new(),
+            collisions: vec![],
+            errors: vec![],
+            ignored: vec![],
+            file_meta: HashMap::new(),
+        }
+    }
+
+    /// Files one path under its photo. Uses directory data only: no photo is opened.
+    fn add(&mut self, path: PathBuf, metadata: Option<std::fs::Metadata>) {
+        let Some(name) = path.file_name().map(|name| name.to_string_lossy()) else {
+            return;
+        };
+        // macOS writes `._IMG_1.CR2` metadata files on exFAT cards. They have a photo's
+        // extension but hold no photo.
+        if name.starts_with("._") {
+            return;
+        }
+        let kind = path
+            .extension()
+            .and_then(|ext| classify(&ext.to_string_lossy()));
+        let Some(kind) = kind else {
+            self.ignored.push(path);
+            return;
+        };
+        let (Some(dir), Some(stem)) = (path.parent(), path.file_stem()) else {
+            return;
+        };
+        let key = AssetKey {
+            dir: dir.to_path_buf(),
+            stem: stem.to_string_lossy().to_lowercase(),
+        };
+        if let Some(metadata) = metadata {
+            self.file_meta.insert(
+                path.clone(),
+                FileMeta {
+                    size: metadata.len(),
+                    modified: metadata.modified().ok(),
+                },
+            );
+        }
+        match self.assets.entry(key) {
+            Entry::Occupied(mut o) => {
+                if let Err(displaced) = o.get_mut().files.insert(kind, path) {
+                    let Some(kept_file) = o.get().files.get(kind) else {
+                        return;
+                    };
+                    self.collisions.push(Collision {
+                        key: o.key().clone(),
+                        kind,
+                        kept: kept_file.to_path_buf(),
+                        displaced,
+                    });
+                };
+            }
+            Entry::Vacant(v) => {
+                v.insert(PhotoAsset::new(kind, path));
+            }
+        }
+    }
+}
+
 pub fn scan_source(source: &Path, options: &ScanOptions) -> ScanResponse {
-    let mut asset_map: HashMap<AssetKey, PhotoAsset> = HashMap::new();
-    let mut collisions: Vec<Collision> = vec![];
-    let mut errors: Vec<walkdir::Error> = vec![];
-    let mut ignored: Vec<PathBuf> = vec![];
-    let mut file_meta: HashMap<PathBuf, FileMeta> = HashMap::new();
+    let mut response = ScanResponse::empty();
     let mut walk = walkdir::WalkDir::new(source);
     if !options.include_subfolders {
         walk = walk.max_depth(1);
     }
-    for e in walk {
-        match e {
-            Err(e) => errors.push(e),
-            Ok(e) => {
-                if !e.file_type().is_file() {
-                    continue;
-                }
-                // macOS writes `._IMG_1.CR2` metadata files on exFAT cards. They
-                // have a photo's extension but hold no photo.
-                if e.file_name().to_string_lossy().starts_with("._") {
-                    continue;
-                }
-                let kind = e
-                    .path()
-                    .extension()
-                    .and_then(|ext| classify(&ext.to_string_lossy()));
-                let Some(kind) = kind else {
-                    ignored.push(e.path().to_path_buf());
-                    continue;
-                };
-                let Some(dir) = e.path().parent() else {
-                    continue;
-                };
-                let key: AssetKey = AssetKey {
-                    dir: dir.to_path_buf(),
-                    stem: e
-                        .path()
-                        .file_stem()
-                        .expect("path stem error")
-                        .to_string_lossy()
-                        .to_lowercase(),
-                };
-
-                let path = e.path().to_path_buf();
-                // Directory data only, so no photo content is read here.
-                if let Ok(metadata) = e.metadata() {
-                    file_meta.insert(
-                        path.clone(),
-                        FileMeta {
-                            size: metadata.len(),
-                            modified: metadata.modified().ok(),
-                        },
-                    );
-                }
-                match asset_map.entry(key) {
-                    Entry::Occupied(mut o) => {
-                        if let Err(displaced) = o.get_mut().files.insert(kind, path) {
-                            let Some(kept_file) = o.get().files.get(kind) else {
-                                continue;
-                            };
-                            collisions.push(Collision {
-                                key: o.key().clone(),
-                                kind,
-                                kept: kept_file.to_path_buf(),
-                                displaced,
-                            });
-                        };
-                    }
-                    Entry::Vacant(v) => {
-                        v.insert(PhotoAsset::new(kind, path));
-                    }
-                }
+    for entry in walk {
+        match entry {
+            Err(err) => response.errors.push(err),
+            Ok(entry) if entry.file_type().is_file() => {
+                let metadata = entry.metadata().ok();
+                response.add(entry.into_path(), metadata);
             }
-        };
+            Ok(_) => {}
+        }
     }
-    ScanResponse {
-        assets: asset_map,
-        collisions,
-        errors,
-        ignored,
-        file_meta,
+    response
+}
+
+/// Pairs these files into photos, as a folder walk would. Files that are gone are left
+/// out, so a list saved earlier can be opened again after some were deleted.
+pub fn scan_files(files: &[PathBuf]) -> ScanResponse {
+    let mut response = ScanResponse::empty();
+    for path in files {
+        if let Ok(metadata) = std::fs::metadata(path)
+            && metadata.is_file()
+        {
+            response.add(path.clone(), Some(metadata));
+        }
     }
+    response
 }
 
 fn classify(extension: &str) -> Option<FileKind> {
@@ -190,6 +204,20 @@ mod tests {
         assert_eq!(double_assets, 7);
         assert_eq!(jpg_only_assets, 2);
         assert_eq!(raw_only_assets, 2);
+    }
+
+    #[test]
+    fn a_list_of_files_pairs_like_a_folder_and_skips_missing_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        build_tree(tmp.path(), &["A.CR2", "A.JPG", "B.JPG", "C.JPG"]);
+        let files: Vec<PathBuf> = ["A.CR2", "A.JPG", "B.JPG", "GONE.JPG"]
+            .iter()
+            .map(|name| tmp.path().join(name))
+            .collect();
+        let result = scan_files(&files);
+        assert_eq!(result.assets.len(), 2);
+        assert_eq!(result.file_meta.len(), 3);
+        assert!(result.errors.is_empty());
     }
 
     #[test]

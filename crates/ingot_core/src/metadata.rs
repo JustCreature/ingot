@@ -167,6 +167,11 @@ pub(crate) fn read_exif_header(asset: &PhotoAsset) -> Option<exif::Exif> {
     read_exif_header_from_path(path, EXIF_HEADER_PREFIX_LEN)
 }
 
+/// The EXIF orientation of one file, 1 to 8.
+pub fn read_orientation(path: &Path) -> Option<u16> {
+    read_exif_data(path)?.orientation
+}
+
 /// The header read for one file, with no lock or asset needed.
 pub(crate) fn read_exif_data(path: &Path) -> Option<ExifAssetData> {
     read_exif_header_from_path(path, EXIF_HEADER_PREFIX_LEN).map(|exif| extract_exif_data(&exif))
@@ -177,7 +182,7 @@ pub(crate) fn read_exif_data(path: &Path) -> Option<ExifAssetData> {
 /// shorter than the budget (no `UnexpectedEof`); `with_capacity` makes it a
 /// single allocation. A field whose value lands beyond the prefix simply fails
 /// to slice later (funnels to `None`); it does not abort the parse.
-fn read_exif_header_from_path(path: &Path, max_bytes: u64) -> Option<exif::Exif> {
+pub(crate) fn read_exif_header_from_path(path: &Path, max_bytes: u64) -> Option<exif::Exif> {
     let file = std::fs::File::open(path).ok()?;
 
     let mut head = Vec::with_capacity(max_bytes as usize);
