@@ -73,6 +73,13 @@ pub fn imports_path() -> Option<PathBuf> {
     Some(dirs::data_dir()?.join("ingot").join("imports.json"))
 }
 
+/// A new file beside the logs of the app's imports, for the copies of this one.
+pub fn new_proofs_path() -> Option<PathBuf> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let name = format!("cli-{}.jsonl", now.ok()?.as_millis());
+    Some(imports_path()?.with_file_name("imports").join(name))
+}
+
 pub fn settings_path() -> Option<PathBuf> {
     Some(dirs::data_dir()?.join("ingot").join("settings.json"))
 }

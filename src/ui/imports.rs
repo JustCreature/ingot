@@ -2,8 +2,7 @@
 //! the app's data folder, swapped in whole on each change.
 
 use std::{
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -17,6 +16,12 @@ pub struct ImportEntry {
     /// Photos seen while it was open, or kept once finalized.
     pub photos: usize,
     pub finalized: bool,
+    /// Where the second copy went. Finalize also works after a restart, and needs it.
+    #[serde(default)]
+    pub second_copy: Option<PathBuf>,
+    /// What Finalize keeps is to go to Google Drive.
+    #[serde(default)]
+    pub gdrive: bool,
 }
 
 pub struct ImportLog {
@@ -39,8 +44,8 @@ impl ImportLog {
         ImportLog { path, entries }
     }
 
-    /// Where the list of an import's files is kept.
-    pub fn files_path(&self, id: u64) -> PathBuf {
+    /// Where the proofs of an import's copies are kept.
+    pub fn proofs_path(&self, id: u64) -> PathBuf {
         self.path
             .with_file_name("imports")
             .join(format!("{id}.jsonl"))
@@ -76,41 +81,6 @@ impl ImportLog {
     }
 }
 
-/// Adds one copied file to an import's list. Written as each copy lands, so an import cut
-/// short by a crash can still be opened.
-pub fn append_file(list: &Path, file: &Path) -> io::Result<()> {
-    if let Some(dir) = list.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let mut line = serde_json::to_string(file)?;
-    line.push('\n');
-    fs::File::options()
-        .create(true)
-        .append(true)
-        .open(list)?
-        .write_all(line.as_bytes())
-}
-
-/// Replaces an import's list, once Finalize has settled what is kept.
-pub fn save_files(list: &Path, files: &[PathBuf]) -> io::Result<()> {
-    let mut text = String::new();
-    for file in files {
-        text.push_str(&serde_json::to_string(file)?);
-        text.push('\n');
-    }
-    write_atomically(list, &text)
-}
-
-/// The files of an import, or `None` if it was made before lists were kept.
-pub fn read_files(list: &Path) -> Option<Vec<PathBuf>> {
-    let text = fs::read_to_string(list).ok()?;
-    Some(
-        text.lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect(),
-    )
-}
-
 pub fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -132,6 +102,8 @@ mod tests {
             destination: "/photos".into(),
             photos: 3,
             finalized: false,
+            second_copy: None,
+            gdrive: false,
         }
     }
 
@@ -166,18 +138,5 @@ mod tests {
             fs::read_to_string(tmp.path().join("imports.damaged.json")).unwrap(),
             "not json"
         );
-    }
-
-    #[test]
-    fn an_imports_files_are_listed_as_they_land_and_settled_at_the_end() {
-        let tmp = tempfile::tempdir().unwrap();
-        let log = ImportLog::open(tmp.path().join("imports.json"));
-        let list = log.files_path(7);
-        assert_eq!(read_files(&list), None);
-        append_file(&list, Path::new("/a/1.CR2")).unwrap();
-        append_file(&list, Path::new("/a/odd \n name.JPG")).unwrap();
-        assert_eq!(read_files(&list).unwrap().len(), 2);
-        save_files(&list, &[PathBuf::from("/a/1.CR2")]).unwrap();
-        assert_eq!(read_files(&list).unwrap(), [PathBuf::from("/a/1.CR2")]);
     }
 }

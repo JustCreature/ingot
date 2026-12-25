@@ -13,8 +13,9 @@ use std::{
 
 use cli::{Command as CliCommand, DevelopArgs, ImportArgs, Usage};
 use ingot_core::{
-    DriveConfig, DriveCredentials, DriveTarget, Engine, EngineConfig, ImportHistory, LocalTarget,
-    ReplicationEvent, ReplicationTarget, ScanOptions, Target, TargetId, TargetKind, plan_import,
+    CopyFacts, DriveConfig, DriveCredentials, DriveTarget, Engine, EngineConfig, ImportHistory,
+    LocalTarget, ProofLog, ReplicationEvent, ReplicationTarget, SavedCopy, ScanOptions, Target,
+    TargetId, TargetKind, plan_import,
 };
 
 fn main() -> ExitCode {
@@ -216,6 +217,12 @@ fn run_import(args: ImportArgs) -> AppResult {
         )?));
     }
 
+    // So that finalizing an import in the app leaves alone what this one counts on.
+    let mut log = match cli::new_proofs_path() {
+        Some(path) => Some(ProofLog::open(&path)?),
+        None => None,
+    };
+
     let started = Instant::now();
     let import = engine.start_import(plan, primary, secondaries, history);
     let previews_thread =
@@ -224,7 +231,14 @@ fn run_import(args: ImportArgs) -> AppResult {
     let mut done = 0;
     for event in import.progress.iter() {
         match event {
-            ReplicationEvent::Verified { .. } => {
+            ReplicationEvent::Verified { replica, .. } => {
+                let copy = SavedCopy {
+                    replica,
+                    facts: CopyFacts::default(),
+                };
+                if let Some(Err(err)) = log.as_mut().map(|log| log.add(&copy)) {
+                    eprintln!("could not note a copy: {err}");
+                }
                 done += 1;
                 if done % 25 == 0 || done == total_files * targets {
                     println!(

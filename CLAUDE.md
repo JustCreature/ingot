@@ -24,7 +24,7 @@ Requirements from the project owner. None of these may be weakened without askin
 - **Culling never waits on copying, and the user must not notice the copy.** No lock held across I/O. Card priority is strict: on-demand reads, then thumbs and previews, then copy (`CardGate`). The copy reads in chunks and holds one slot at most.
 - **Pictures load strictly in display order, in stages:** every header thumbnail, then every preview, with on-demand full size or RAW above both. Focus pulls nearby photos forward; the rest stay in order.
 - **The import flow:** name and destination first; choosing the source starts copying everything and opens the grid; choosing happens in the grid while it runs; Finalize stops queued copies of unchosen files, removes copies already made of them, and finishes the rest.
-- **Removal is proof-gated.** The one code path that removes from a target is `sweep.rs`: only a file this import newly wrote (`VerifiedReplica::newly_written`), hash re-checked, never the source, and to the Trash. A file already there or changed since stays.
+- **Removal is proof-gated.** The one code path that removes from a target is `sweep.rs`: only a file its import newly wrote (`VerifiedReplica::newly_written`), hash re-checked, never the source, and to the Trash. A file already there or changed since stays, and so does one that a kept photo or a later import also counts on. Proofs are saved to disk so Finalize works after a restart (the owner's decision, 2026-12-25); that must never let anything go that wasn't on screen and listed first.
 - **Drive gets nothing before Finalize,** because Ingot never deletes from Drive.
 - **Nothing that reads the card or hashes runs on the UI thread.**
 - **Never touch the source card** when deleting or writing sidecars. Source deletion is out of scope for v1.
@@ -42,7 +42,7 @@ src/
     app.rs               everything drawn, and the background work it starts
     library.rs           culling logic and the key map; no drawing, so testable
     images.rs            JPEG decoding off the UI thread, newest first; textures by byte budget
-    imports.rs           the named import list in the left panel, and each import's files
+    imports.rs           the named import list in the left panel
     export.rs            export window state, and the work for one photo
     settings.rs          remembered choices, typed folder paths
     menu.rs              macOS: routes Quit through the window, so it can ask first
@@ -63,6 +63,7 @@ crates/ingot_core/       engine library, no UI dependencies
       mod.rs             CopyEngine, ReplicationTarget, VerifiedReplica, claims
       gate.rs            CardGate: strict card priority, simulated slow card
       local.rs           LocalTarget: temp, verify, no-replace publish
+      proofs.rs          VerifiedReplica on disk, one log per import; leave_shared
       drive.rs           DriveTarget: pacer, resumable upload, ContainedFolder
       drive_auth.rs      desktop sign-in (PKCE), token refresh
   examples/              bench_enrich, bench_preview, bench_ingest, bench_read_threads, bench_replicate, bench_cluster, bench_culling
@@ -106,6 +107,8 @@ Mistakes actually made on this project, and what they taught. Add to this list w
 
 **Data safety**
 - An early `LocalTarget` called `remove_file(dst)` when verification failed, which could delete a good file already there. Verify the temp file *before* giving it the real name, and have no code path that removes a destination except the proof-gated one in `sweep.rs`.
+- The same photo in two folders of a card shares one copy, since the second finds an identical file already there. Going photo by photo, Finalize and the sweep put the only copy of a *picked* photo in the Trash because its twin wasn't picked. Before removing a file, check that nothing being kept points at it (`copies_in_use`).
+- A saved proof ages. By the time it is used, another import may count on the same file, a disk may be unplugged, or a photo may be gone from the first disk while its second copy is the last one. `leave_shared` and `Reopened::new` only ever drop files from the removal, and if a log can't be read nothing is removed.
 - Routing by `file_stem` gave a RAW and its JPEG the same destination, so one replaced the other. Keep the real file name and test a RAW+JPEG pair.
 - `rename` silently replaces an existing file, even after a check. Publish with `hard_link`, which fails atomically; exFAT has no hard links, so fall back to check-then-rename there.
 - Treating "destination exists" as a failure blocked re-runs and lost photos that merely shared a name. Compare by hash: same is done, different gets `-2`.
@@ -218,9 +221,9 @@ These are deliberate design decisions, not suggestions. Preserve them in any imp
 
 **Current state (2026-12-25):** the app works end to end: import, cull, cluster, develop, export, reopen, trash rejected copies. Phases 3, 4 and 5 are built apart from what "Not built" lists. The owner tested the first app build; the import-first flow and clusters are that feedback, and await a second test, as does the review that followed (reopening, undo, export, checks before copying).
 
-**Import flow (`src/ui/app.rs`, `ImportQueue`, `Engine::start_session`, `sweep.rs`):** launchpad (name, destination, options, then source). Choosing the source lists the folder, then starts copy, header reads and previews together, and opens the grid. Selection is the Pick flag, so nothing is selected by default; Reject takes unread files off the live `ImportQueue`, as the design's "held". Finalize confirms with the removal list, closes the queue, then in the background flushes sidecars, trashes unchosen copies (`plan_removal`, `execute_removal`), uploads kept files to Drive (`upload_blocking`), and writes the history for what was kept. Nothing reaches the history until then, so re-importing after a crash finds identical files already there, which then won't be removed. Imports and their names persist in `imports.json`, and the files of each in `imports/<id>.jsonl`, written as copies land and settled at Finalize. Measured on 10,000 files on the internal SSD: listing 77 ms, planning 23 ms (`bench_cluster`).
+**Import flow (`src/ui/app.rs`, `ImportQueue`, `Engine::start_session`, `sweep.rs`):** launchpad (name, destination, options, then source). Choosing the source lists the folder, then starts copy, header reads and previews together, and opens the grid. Selection is the Pick flag, so nothing is selected by default; Reject takes unread files off the live `ImportQueue`, as the design's "held". Finalize confirms with the removal list, closes the queue, then in the background flushes sidecars, trashes unchosen copies (`plan_removal`, `execute_removal`), uploads kept files to Drive (`upload_blocking`), and writes the history for what was kept. Nothing reaches the history until then, so re-importing after a crash finds identical files already there, which then won't be removed. Imports and their names persist in `imports.json`, and the proofs of each in `imports/<id>.jsonl`, written as copies land and settled at Finalize. Command line imports write `imports/cli-<time>.jsonl`, only so that the app leaves their copies alone. Measured on 10,000 files on the internal SSD: listing 77 ms, planning 23 ms (`bench_cluster`).
 
-**Opening without importing (2026-12-25, `Listing`, `Browse`):** clicking an earlier import opens its files with no session, so there is no queue, no Finalize and no removal; ratings go to sidecars beside those copies. An import from before file lists were kept opens its whole folder instead, and writes nothing there, since the folder may hold photos Ingot didn't copy. "Open a folder" does the same for any folder and never writes there. Decisions come from `triage.jsonl`, then from a sidecar, which covers photos renamed on import. **Open question for the owner:** an import closed before Finalize can't take copies back later, because the `VerifiedReplica` proofs live in memory. Saving them would widen the removal rule, so it needs a yes first.
+**Opening without importing (2026-12-25, `Listing`, `Browse`):** clicking an earlier import opens its copies with no session, so there is no queue; ratings go to sidecars beside every copy. If it was never finalized, `Reopened` holds its saved proofs and Finalize is offered, through the same `finalize` as a running import. An import from before proofs were saved opens its whole folder instead, and writes nothing there, since the folder may hold photos Ingot didn't copy. "Open a folder" does the same for any folder and never writes there. Decisions come from `triage.jsonl`, under the photo's name on the card even if the copy was renamed (`Photo::decided_as`), then from a sidecar. What a closed import had not copied yet can't be resumed; the window says how many photos that is.
 
 **Before copying (2026-12-25, `check_import`, `space_problem`):** refuses a destination on the source or anywhere on its card, a second copy to the same folder, a relative path, an empty folder, and a disk without room. Only the last can be overruled, by choosing the source again.
 

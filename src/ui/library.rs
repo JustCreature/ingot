@@ -32,6 +32,20 @@ pub struct Photo {
     pub raw: Option<PathBuf>,
     pub has_jpeg: bool,
     pub files: Vec<PathBuf>,
+    /// What its rating and flag are saved under.
+    pub decided_as: TriageKey,
+}
+
+/// What is known about photos besides the files themselves, when they are Ingot's copies.
+#[derive(Default)]
+pub struct Known {
+    /// Decisions read from sidecars, for photos this computer has no record of.
+    pub sidecars: HashMap<AssetKey, TriageRecord>,
+    /// What each file's photo was decided as on the card. A copy may have been renamed.
+    /// More than one if the card had the same photo twice.
+    pub decided_as: HashMap<PathBuf, Vec<TriageKey>>,
+    /// Other copies of a file, which get the same sidecars.
+    pub other_copies: HashMap<PathBuf, Vec<PathBuf>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,11 +312,15 @@ impl Drop for TriageWriter {
     }
 }
 
-fn key_of(photo: &Photo) -> TriageKey {
-    TriageKey {
-        stem: photo.key.stem.clone(),
-        taken: photo.taken,
-    }
+/// The key a photo was decided under. If there are several, one that was picked wins, so
+/// that a pick is never forgotten.
+fn saved_key(keys: &[TriageKey], triage: Option<&TriageStore>) -> Option<TriageKey> {
+    let record = |key: &&TriageKey| triage.and_then(|triage| triage.get(key));
+    keys.iter()
+        .find(|key| record(key).is_some_and(|saved| saved.state == TriageState::Accepted))
+        .or_else(|| keys.iter().find(|key| record(key).is_some()))
+        .or_else(|| keys.first())
+        .cloned()
 }
 
 /// Whether there is anything to write in a sidecar.
@@ -313,17 +331,11 @@ fn is_decided(record: &TriageRecord) -> bool {
 impl Library {
     #[cfg(test)]
     pub fn new(store: Arc<RwLock<ScanResponse>>, triage_path: &Path) -> Self {
-        Self::with_sidecars(store, triage_path, &HashMap::new())
+        Self::with_known(store, triage_path, Known::default())
     }
 
-    /// Builds the list from a finished scan and restores any saved decisions. `found` has
-    /// ones read from sidecars, for photos this computer has no record of, such as ones
-    /// renamed on import.
-    pub fn with_sidecars(
-        store: Arc<RwLock<ScanResponse>>,
-        triage_path: &Path,
-        found: &HashMap<AssetKey, TriageRecord>,
-    ) -> Self {
+    /// Builds the list from a finished scan and restores any saved decisions.
+    pub fn with_known(store: Arc<RwLock<ScanResponse>>, triage_path: &Path, known: Known) -> Self {
         let warnings = Arc::new(Mutex::new(vec![]));
         let sidecars = spawn_sidecar_writer(Arc::clone(&warnings));
         let triage = match TriageStore::open(triage_path.to_path_buf()) {
@@ -367,10 +379,19 @@ impl Library {
                     .filter_map(|path| meta_of(path))
                     .map(|meta| meta.size)
                     .sum();
+                let taken = file_date.or(asset.exif_data.captured_at);
+                let decided_as = file_paths
+                    .iter()
+                    .find_map(|path| saved_key(known.decided_as.get(*path)?, triage.as_ref()))
+                    .unwrap_or_else(|| TriageKey {
+                        stem: key.stem.clone(),
+                        taken,
+                    });
                 let photo = Photo {
                     key: key.clone(),
                     name,
-                    taken: file_date.or(asset.exif_data.captured_at),
+                    decided_as,
+                    taken,
                     captured: asset.exif_data.captured_at,
                     size,
                     orientation: asset.exif_data.orientation.unwrap_or(1),
@@ -385,8 +406,8 @@ impl Library {
                 };
                 let saved = triage
                     .as_ref()
-                    .and_then(|t| t.get(&key_of(&photo)))
-                    .or_else(|| found.get(key));
+                    .and_then(|t| t.get(&photo.decided_as))
+                    .or_else(|| known.sidecars.get(key));
                 if let Some(saved) = saved {
                     asset.rating = saved.rating;
                     asset.state = saved.state;
@@ -445,7 +466,7 @@ impl Library {
             clusters_dirty: true,
             index_of,
             index_of_file,
-            local_copies: HashMap::new(),
+            local_copies: known.other_copies,
             develop,
             sidecars_in_place: false,
             undo: vec![],
@@ -622,7 +643,10 @@ impl Library {
             triage.save(
                 changes
                     .iter()
-                    .map(|change| (key_of(&self.photos[change.index]), change.after.clone()))
+                    .map(|change| {
+                        let photo = &self.photos[change.index];
+                        (photo.decided_as.clone(), change.after.clone())
+                    })
                     .collect(),
             );
         }
@@ -854,21 +878,19 @@ impl Library {
     /// Writes one sidecar beside each local copy. The source is never written to.
     fn write_sidecars_for(&self, index: usize, record: &TriageRecord) {
         let photo = &self.photos[index];
-        let copies: Vec<&PathBuf> = if self.sidecars_in_place {
-            photo.files.iter().collect()
-        } else {
-            photo
-                .files
-                .iter()
-                .filter(|file| {
-                    self.sidecar_keep
-                        .as_ref()
-                        .is_none_or(|keep| keep.contains(*file))
-                })
-                .filter_map(|file| self.local_copies.get(file))
-                .flatten()
-                .collect()
-        };
+        let copies = photo
+            .files
+            .iter()
+            .filter(|file| {
+                self.sidecar_keep
+                    .as_ref()
+                    .is_none_or(|keep| keep.contains(*file))
+            })
+            .flat_map(|file| {
+                let own = self.sidecars_in_place.then_some(file);
+                own.into_iter()
+                    .chain(self.local_copies.get(file).into_iter().flatten())
+            });
         // A RAW and its JPEG share one sidecar.
         let mut written = HashSet::new();
         for copy in copies {
@@ -904,6 +926,11 @@ impl Library {
                 self.write_sidecars_for(index, &record);
             }
         }
+    }
+
+    /// What the photo of this file is saved under.
+    pub fn decided_as(&self, file: &Path) -> Option<&TriageKey> {
+        Some(&self.photos[*self.index_of_file.get(file)?].decided_as)
     }
 
     pub fn record_failure(&mut self, source: &Path) {
@@ -991,6 +1018,14 @@ impl Library {
             })
             .flat_map(|photo| photo.files.iter().cloned())
             .collect()
+    }
+
+    /// How many photos have at least one of these files.
+    pub fn photos_among(&self, files: &HashSet<PathBuf>) -> usize {
+        self.photos
+            .iter()
+            .filter(|photo| photo.files.iter().any(|file| files.contains(file)))
+            .count()
     }
 
     /// Answers once every sidecar queued so far has been written.
@@ -1520,11 +1555,14 @@ mod tests {
             })
             .ok(),
         };
-        let found = HashMap::from([(library.photos[1].key.clone(), record)]);
-        let library = Library::with_sidecars(
+        let known = Known {
+            sidecars: HashMap::from([(library.photos[1].key.clone(), record)]),
+            ..Default::default()
+        };
+        let library = Library::with_known(
             library.store.clone(),
             &tmp.path().join("other-triage.jsonl"),
-            &found,
+            known,
         );
         let photo = library.photos[1].clone();
         assert_eq!(library.decisions(&photo.key), (4, TriageState::Accepted));

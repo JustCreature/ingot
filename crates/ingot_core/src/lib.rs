@@ -38,10 +38,11 @@ pub use metadata::{
     enrich_assets, get_embedded_preview_location, read_embedded_preview, read_orientation,
 };
 pub use replicate::{
-    CardGate, CardPermit, CopyEngine, DEFAULT_READ_CHUNK, DRIVE_ROOT_FOLDER, DriveConfig,
-    DriveCredentials, DriveTarget, FileInfo, ImportQueue, LocalTarget, ReplicaLocation,
-    ReplicationEvent, ReplicationFailure, ReplicationReport, ReplicationTarget, TargetId,
-    UploadFile, VerifiedReplica, drive_login,
+    CardGate, CardPermit, CopyEngine, CopyFacts, DEFAULT_READ_CHUNK, DRIVE_ROOT_FOLDER,
+    DriveConfig, DriveCredentials, DriveTarget, FileInfo, ImportQueue, LocalTarget, ProofLog,
+    ReplicaLocation, ReplicationEvent, ReplicationFailure, ReplicationReport, ReplicationTarget,
+    SavedCopy, TargetId, UploadFile, VerifiedReplica, drive_login, leave_shared, read_proofs,
+    write_proofs,
 };
 pub use route::{Target, TargetKind};
 pub use scan::{

@@ -18,7 +18,7 @@ A fast RAW + JPEG photo importer and culling app, written in Rust. Choose where 
 - **RAW develop.** A scene-referred pipeline ported from [darktable](https://github.com/darktable-org/darktable), with Lightroom-style sliders. Copy the settings of one photo and paste them onto a whole selection.
 - **Export.** One photo, the selection or all picks, as JPEGs at the size and quality you choose. Camera and lens details are kept, location is left out, and an existing file is never replaced.
 - **Undo.** `Cmd+Z` takes back any flag, rating or develop change, however many photos it touched.
-- **Come back later.** Click an earlier import to open it again with its picks, ratings and edits. Or open any folder just to look: nothing is copied, and nothing is written there.
+- **Come back later.** Click an earlier import to open it again with its picks, ratings and edits. If you hadn't finalized it, you still can. Or open any folder just to look: nothing is copied, and nothing is written there.
 - **Safe removal.** A copy only goes with proof that this import wrote it, only if it is unchanged, and only to the Trash. Files that were already there, and the source, are never touched.
 
 ## Install
@@ -82,7 +82,7 @@ Use `cargo run --release --` in place of `ingot` when running from the repo. `in
 - **Not built yet:** highlight reconstruction, denoise, lens correction, color balance, tone curve, HSL, crop, presets, collections and a catalog.
 - **Develop look:** demosaic, tone curve and sharpening are darktable ports. Highlights, shadows, whites, blacks, saturation and vibrance are simpler versions of Ingot's own.
 - **Sidecars** are written beside copies. When you open an earlier import or a folder, Ingot's own store comes first, and a sidecar fills in for photos it has no record of. A sidecar from another program is read but never changed.
-- **Finalize before you quit.** Ratings are always kept, but only the session that made the copies can take back the ones you didn't pick.
+- **Quitting during a copy** keeps what has been copied, and you can open the import again and finalize it. The rest isn't resumed: import the card again for those photos.
 - **Develop** shows the whole photo only. 1:1 works in the loupe, on the camera's own JPEG.
 
 ## Development

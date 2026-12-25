@@ -16,14 +16,14 @@ use eframe::egui::{
     StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
 use ingot_core::{
-    AssetKey, DEFAULT_SENSITIVITY, DRIVE_ROOT_FOLDER, DateFolders, DriveConfig, DriveCredentials,
-    DriveTarget, Engine, EngineConfig, ExtensionCase, FileInfo, Fingerprint, ImportHandle,
-    ImportHistory, ImportOptions, ImportQueue, LoadEvent, LocalTarget, NameTemplate, Organize,
-    PlannedFile, RemovalPlan, ReplicaLocation, ReplicationEvent, ReplicationReport,
-    ReplicationTarget, ScanOptions, Selection, SweepReport, Target, TargetId, TargetKind,
-    TriageRecord, TriageState, UploadFile, VerifiedReplica, disk_space, execute_removal,
-    execute_sweep, plan_import, plan_removal, plan_sweep, planned_relative, preview, read_sidecar,
-    sidecar_path, upload_blocking,
+    AssetKey, CopyFacts, DEFAULT_SENSITIVITY, DRIVE_ROOT_FOLDER, DateFolders, DriveConfig,
+    DriveCredentials, DriveTarget, DuplicateKey, Engine, EngineConfig, ExtensionCase, FileInfo,
+    Fingerprint, ImportHandle, ImportHistory, ImportOptions, ImportQueue, LoadEvent, LocalTarget,
+    NameTemplate, Organize, PlannedFile, ProofLog, RemovalPlan, ReplicationEvent,
+    ReplicationReport, ReplicationTarget, SavedCopy, ScanOptions, Selection, SweepReport, Target,
+    TargetId, TargetKind, TriageState, UploadFile, VerifiedReplica, disk_space, execute_removal,
+    execute_sweep, leave_shared, plan_import, plan_removal, plan_sweep, planned_relative, preview,
+    read_proofs, read_sidecar, sidecar_path, upload_blocking, write_proofs,
 };
 use ingot_develop::{DevelopParams, PreviewBase, WhiteBalance};
 
@@ -31,8 +31,8 @@ use super::{
     AppPaths,
     export::{ExportForm, ExportItem, ExportScope, SIZES, export_photo},
     images::{ImageCache, Tier, decode_jpeg},
-    imports::{ImportEntry, ImportLog, append_file, read_files, save_files},
-    library::{Command, Filter, Library, Photo, command_for},
+    imports::{ImportEntry, ImportLog},
+    library::{Command, Filter, Known, Library, Photo, command_for},
     settings::{Settings, typed_folder},
 };
 
@@ -83,7 +83,7 @@ enum Msg {
         gdrive: bool,
     },
     /// The folder's names are known. No photo has been opened.
-    Listed(Listed),
+    Listed(Box<Listed>),
     ListingFailed(ListingProblem),
     Load(LoadEvent),
     Hashed(AssetKey, Fingerprint, Vec<u32>, bool),
@@ -103,7 +103,10 @@ enum Msg {
     },
     SweepDone(Result<SweepReport, String>),
     Finalized(FinalizeResult),
+    /// Nothing was touched, and it can be tried again.
+    FinalizeFailed(String),
     Stopped(FinalizeResult),
+    Warning(String),
 }
 
 /// What a finalized import did, for the report at the end.
@@ -121,10 +124,11 @@ struct FinalizeResult {
 struct Listed {
     engine: Arc<Engine>,
     already_imported: HashSet<PathBuf>,
-    /// Decisions read from sidecars, for photos opened from a disk.
-    found: HashMap<AssetKey, TriageRecord>,
+    known: Known,
     /// Every photo is a copy Ingot made, so sidecars may go beside them.
     own_copies: bool,
+    /// Set for an import that still waits for Finalize, or why that can't be done now.
+    reopened: Option<Result<Reopened, String>>,
     ignored: usize,
     errors: usize,
 }
@@ -152,8 +156,109 @@ enum Listing {
     },
     /// A folder to look through, copying nothing.
     Folder(PathBuf),
-    /// An earlier import: the files on its list, or its whole folder if it has none.
-    Past { list: PathBuf, folder: PathBuf },
+    /// An earlier import: the copies in its log, or its whole folder if it has none.
+    Past { log: PathBuf, import: ImportEntry },
+}
+
+/// An earlier import that was closed before Finalize, open again with its saved proofs.
+/// The photos on screen are the copies here, not the files on the card.
+struct Reopened {
+    import: ImportEntry,
+    /// Every copy the import made.
+    copies: Vec<SavedCopy>,
+    /// The ones Finalize may take back: still there, and of a photo that is on screen.
+    removable: Vec<VerifiedReplica>,
+    /// What to know before Finalize.
+    notes: Vec<String>,
+    finalizing: bool,
+}
+
+impl Reopened {
+    /// Runs in the background, since it looks at every copy.
+    fn new(
+        import: ImportEntry,
+        log: &Path,
+        copies: Vec<SavedCopy>,
+        shown: &HashSet<PathBuf>,
+    ) -> Result<Self, String> {
+        let primaries = || {
+            copies
+                .iter()
+                .filter(|copy| copy.replica.target() == PRIMARY)
+        };
+        // Nothing goes that couldn't be seen and chosen first.
+        let on_screen: HashSet<&Path> = primaries()
+            .filter(|copy| copy.local_path().is_some_and(|path| shown.contains(path)))
+            .map(|copy| copy.replica.source())
+            .collect();
+        let mut removable: Vec<VerifiedReplica> = copies
+            .iter()
+            .filter(|copy| on_screen.contains(copy.replica.source()))
+            .filter(|copy| copy.local_path().is_some_and(Path::exists))
+            .map(|copy| copy.replica.clone())
+            .collect();
+        leave_shared(&mut removable, log).map_err(io_err)?;
+
+        let mut notes = vec![];
+        let photos: HashSet<(Option<&Path>, String)> = primaries()
+            .map(|copy| {
+                let source = copy.replica.source();
+                let stem = source.file_stem().unwrap_or_default();
+                (source.parent(), stem.to_string_lossy().to_lowercase())
+            })
+            .collect();
+        match import.photos.saturating_sub(photos.len()) {
+            0 => {}
+            1 => notes.push(
+                "1 photo on the card wasn't copied. If you want it, import the card again."
+                    .to_string(),
+            ),
+            many => notes.push(format!(
+                "{many} photos on the card weren't copied. If you want them, import the card again."
+            )),
+        }
+        if let Some(second) = &import.second_copy
+            && !second.is_dir()
+        {
+            notes.push(format!(
+                "The second copy at {} isn't connected, so everything there stays. To tidy it too, connect it and open this import again first.",
+                second.display()
+            ));
+        }
+        Ok(Reopened {
+            import,
+            copies,
+            removable,
+            notes,
+            finalizing: false,
+        })
+    }
+
+    /// The files on the card that these copies came from. That is what proofs go by, and
+    /// it covers the second copy too.
+    fn sources_of(&self, files: &HashSet<PathBuf>) -> HashSet<PathBuf> {
+        self.copies
+            .iter()
+            .filter(|copy| copy.replica.target() == PRIMARY)
+            .filter(|copy| copy.local_path().is_some_and(|path| files.contains(path)))
+            .map(|copy| copy.replica.source().to_path_buf())
+            .collect()
+    }
+}
+
+/// Everything the end of an import needs, whether it is still running or open again.
+struct FinalizeJob {
+    copies: Vec<SavedCopy>,
+    removable: Vec<VerifiedReplica>,
+    /// The files on the card whose copies stay.
+    keep: HashSet<PathBuf>,
+    kept_photos: usize,
+    destination: PathBuf,
+    local_targets: usize,
+    wants_drive: bool,
+    drive: Option<Arc<dyn ReplicationTarget>>,
+    log: PathBuf,
+    problems: Vec<String>,
 }
 
 /// Photos opened where they are, with nothing being copied.
@@ -388,6 +493,8 @@ struct Session {
     options: ImportOptions,
     destination: PathBuf,
     next_number: u64,
+    /// Saved with each proof. Shared with the thread that writes them.
+    facts: Arc<Mutex<HashMap<PathBuf, CopyFacts>>>,
     /// Each file keeps the name and number it was first given, even if it leaves the
     /// queue and comes back.
     planned: HashMap<PathBuf, PlannedFile>,
@@ -437,6 +544,7 @@ pub struct IngotApp {
     source: Option<PathBuf>,
     /// Set when photos are open without an import running.
     browse: Option<Browse>,
+    reopened: Option<Reopened>,
     engine: Option<Arc<Engine>>,
     library: Option<Library>,
     scanning: bool,
@@ -552,6 +660,7 @@ impl IngotApp {
             opened: ANY_FOLDER + 1,
             source: None,
             browse: None,
+            reopened: None,
             engine: None,
             library: None,
             scanning: false,
@@ -755,21 +864,21 @@ impl IngotApp {
         let Some(entry) = self.imports.entries.iter().find(|entry| entry.id == id) else {
             return;
         };
-        let (title, folder) = (entry.name.clone(), entry.destination.clone());
+        let import = entry.clone();
         self.form.error = None;
         if !self.leave_session() {
             return;
         }
-        self.open(
-            Listing::Past {
-                list: self.imports.files_path(id),
-                folder,
-            },
-            Some(Browse {
-                title,
-                import: Some(id),
-            }),
-        );
+        self.open_past(import);
+    }
+
+    fn open_past(&mut self, import: ImportEntry) {
+        let browse = Browse {
+            title: import.name.clone(),
+            import: Some(import.id),
+        };
+        let log = self.imports.proofs_path(import.id);
+        self.open(Listing::Past { log, import }, Some(browse));
     }
 
     /// Lists photos in the background, after letting go of everything about the ones
@@ -789,6 +898,7 @@ impl IngotApp {
             Listing::Past { .. } => None,
         };
         self.browse = browse;
+        self.reopened = None;
         self.library = None;
         self.scanning = true;
         self.previews_done = false;
@@ -825,7 +935,7 @@ impl IngotApp {
         let config = self.engine_config.clone();
         std::thread::spawn(move || {
             out.send(match list_photos(listing, config, history_path) {
-                Ok(listed) => Msg::Listed(listed),
+                Ok(listed) => Msg::Listed(Box::new(listed)),
                 Err(why) => Msg::ListingFailed(why),
             });
         });
@@ -837,6 +947,7 @@ impl IngotApp {
         self.scanning = false;
         self.library = None;
         self.browse = None;
+        self.reopened = None;
         self.source = None;
         if let Some(engine) = self.engine.take() {
             engine.stop_loading();
@@ -848,15 +959,31 @@ impl IngotApp {
         self.scanning = false;
         self.ignored = listed.ignored;
         self.scan_errors = listed.errors;
-        let mut library = Library::with_sidecars(
+        let mut library = Library::with_known(
             Arc::clone(&listed.engine.scan_response),
             &self.paths.triage,
-            &listed.found,
+            listed.known,
         );
         library.mark_already_imported(&listed.already_imported);
         library.auto_advance = self.settings.auto_advance;
         library.set_sensitivity(self.settings.sensitivity);
         library.sidecars_in_place = listed.own_copies;
+        match listed.reopened {
+            Some(Ok(mut reopened)) => {
+                if reopened.import.gdrive
+                    && let Err(why) = self.drive_target()
+                {
+                    reopened.notes.push(format!(
+                        "Google Drive isn't ready, so nothing will be uploaded: {why}"
+                    ));
+                }
+                self.reopened = Some(reopened);
+            }
+            Some(Err(why)) => {
+                library.warn(format!("This import can't be finalized right now: {why}"));
+            }
+            None => {}
+        }
         self.library = Some(library);
         self.engine = Some(listed.engine);
         if self.browse.is_none()
@@ -912,6 +1039,7 @@ impl IngotApp {
             .session
             .as_ref()
             .is_some_and(|session| matches!(session.phase, Phase::Stopping { .. }));
+        let finalizing = finalizing || self.reopened.as_ref().is_some_and(|r| r.finalizing);
         if finalizing || stopping || (copying && pending > 0) {
             let why = "Finalize this import or wait for it to finish first.".to_string();
             self.say(why.clone());
@@ -928,6 +1056,16 @@ impl IngotApp {
         self.form.name = default_import_name();
         self.form.error = None;
         self.import_open = true;
+    }
+
+    fn drive_target(&self) -> Result<Arc<dyn ReplicationTarget>, String> {
+        if let Some(fake) = &self.drive_override {
+            return Ok(Arc::clone(fake));
+        }
+        let credentials = DriveCredentials::load(&self.paths.gdrive).map_err(io_err)?;
+        let id = TargetId(DRIVE_TARGET_ID);
+        let target = DriveTarget::new(id, DriveConfig::default(), credentials).map_err(io_err)?;
+        Ok(Arc::new(target))
     }
 
     /// Starts the import, the moment the folder is listed. The copy, the headers and
@@ -969,18 +1107,8 @@ impl IngotApp {
         let local_targets = targets.len();
         let drive: Option<Arc<dyn ReplicationTarget>> = if !self.form.gdrive {
             None
-        } else if let Some(fake) = &self.drive_override {
-            Some(Arc::clone(fake))
         } else {
-            let credentials = DriveCredentials::load(&self.paths.gdrive).map_err(io_err)?;
-            Some(Arc::new(
-                DriveTarget::new(
-                    TargetId(DRIVE_TARGET_ID),
-                    DriveConfig::default(),
-                    credentials,
-                )
-                .map_err(io_err)?,
-            ))
+            Some(self.drive_target()?)
         };
         if let Some(drive) = &drive {
             targets.push(TargetInfo {
@@ -1006,6 +1134,8 @@ impl IngotApp {
             destination: PathBuf::from(&destination),
             photos,
             finalized: false,
+            second_copy: (local_targets > 1).then(|| PathBuf::from(self.form.second_copy.trim())),
+            gdrive: drive.is_some(),
         }) {
             self.status = Some(format!("Could not save the import list: {err}"));
         }
@@ -1016,6 +1146,7 @@ impl IngotApp {
             next_number: options.start_number,
             options,
             destination: PathBuf::from(destination),
+            facts: Arc::default(),
             planned: HashMap::new(),
             targets,
             local_targets,
@@ -1049,21 +1180,49 @@ impl IngotApp {
         Ok(())
     }
 
+    /// Passes the copy's progress on, and saves each proof as its copy lands. With them an
+    /// import closed early, or cut short, can be opened again and finalized.
     fn forward_progress(&self, handle: ImportHandle) {
         let out = self.outbox();
-        // Kept as each copy lands, so an import cut short can still be opened.
-        let list = self
-            .session
-            .as_ref()
-            .map(|session| self.imports.files_path(session.id));
+        let saving = self.session.as_ref().map(|session| {
+            (
+                self.imports.proofs_path(session.id),
+                Arc::clone(&session.facts),
+            )
+        });
         std::thread::spawn(move || {
+            let mut warned = false;
+            let mut warn = |err: String| {
+                if !std::mem::replace(&mut warned, true) {
+                    out.send(Msg::Warning(format!(
+                        "Finalize this import before closing Ingot. Its copies couldn't be noted for later: {err}"
+                    )));
+                }
+            };
+            let mut log = saving.and_then(|(path, facts)| match ProofLog::open(&path) {
+                Ok(log) => Some((log, facts)),
+                Err(err) => {
+                    warn(err.to_string());
+                    None
+                }
+            });
             for event in handle.progress.iter() {
-                if let (Some(list), ReplicationEvent::Verified { replica, .. }) = (&list, &event)
-                    && replica.target() == PRIMARY
-                    && let ReplicaLocation::Local(path) = replica.location()
+                if let (Some((log, facts)), ReplicationEvent::Verified { replica, .. }) =
+                    (&mut log, &event)
                 {
-                    // Only the list for reopening. The copy itself is safe either way.
-                    let _ = append_file(list, path);
+                    let facts = facts
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(replica.source())
+                        .cloned()
+                        .unwrap_or_default();
+                    let copy = SavedCopy {
+                        replica: replica.clone(),
+                        facts,
+                    };
+                    if let Err(err) = log.add(&copy) {
+                        warn(err.to_string());
+                    }
                 }
                 out.send(Msg::Copy(event));
             }
@@ -1091,21 +1250,23 @@ impl IngotApp {
         let Some(library) = &self.library else {
             return;
         };
-        let replicas = library.replicas.clone();
+        let mut replicas = library.replicas.clone();
+        let log = self
+            .session
+            .as_ref()
+            .map(|session| self.imports.proofs_path(session.id));
         let remover = self.remover;
         let out = self.outbox();
         std::thread::spawn(move || {
             let _ = flushed.recv();
             let mut result = FinalizeResult::default();
-            if remove_copies {
-                let plan = plan_removal(&replicas, &HashSet::new());
-                result.already_there = plan.already_there.len();
-                let removal = remover(&plan);
-                result.sidecars_trashed = removal.sidecars_trashed.len();
-                for (path, why) in &removal.failures {
-                    result.problems.push(format!("{}: {why}", path.display()));
+            if remove_copies && let Some(log) = log {
+                match leave_shared(&mut replicas, &log) {
+                    Ok(()) => take_back(&replicas, &HashSet::new(), remover, &mut result),
+                    Err(err) => result
+                        .problems
+                        .push(format!("No copies were removed: {err}")),
                 }
-                result.trashed = removal.trashed;
             }
             out.send(Msg::Stopped(result));
         });
@@ -1180,7 +1341,16 @@ impl IngotApp {
             match plan_import(&library.store, source, &options, None) {
                 Ok(plan) => {
                     session.next_number = plan.next_number;
+                    let mut facts = session.facts.lock().unwrap_or_else(PoisonError::into_inner);
                     for file in plan.files {
+                        facts.insert(
+                            file.source.clone(),
+                            CopyFacts {
+                                modified: file.modified,
+                                duplicate_key: Some(file.duplicate_key.clone()),
+                                decided_as: library.decided_as(&file.source).cloned(),
+                            },
+                        );
                         session.planned.insert(file.source.clone(), file);
                     }
                     for failure in plan.failures {
@@ -1269,6 +1439,10 @@ impl IngotApp {
     /// The choice is confirmed. Stops queued copies of everything else and lets the
     /// copy finish. The rest happens when it reports in (`finish_finalize`).
     fn confirm_finalize(&mut self, keep_unflagged: bool) {
+        if self.reopened.is_some() {
+            self.finalize_reopened(keep_unflagged);
+            return;
+        }
         let stopped = self
             .session
             .as_ref()
@@ -1304,28 +1478,94 @@ impl IngotApp {
         }
     }
 
-    /// The copy has stopped. In the background: takes back what wasn't chosen, sends
-    /// what was to Google Drive, and records the result.
+    /// Finalizes an import that was closed before. Nothing is left to copy, so this goes
+    /// straight to the end.
+    fn finalize_reopened(&mut self, keep_unflagged: bool) {
+        let (Some(library), Some(reopened)) = (&mut self.library, &mut self.reopened) else {
+            return;
+        };
+        if reopened.finalizing {
+            return;
+        }
+        reopened.finalizing = true;
+        let files = library.files_to_keep(keep_unflagged);
+        let import = &reopened.import;
+        let mut job = FinalizeJob {
+            copies: reopened.copies.clone(),
+            removable: reopened.removable.clone(),
+            keep: reopened.sources_of(&files),
+            kept_photos: library.photos_among(&files),
+            destination: import.destination.clone(),
+            local_targets: 1 + usize::from(import.second_copy.is_some()),
+            wants_drive: import.gdrive,
+            drive: None,
+            log: self.imports.proofs_path(import.id),
+            problems: vec![],
+        };
+        library.sidecar_keep = Some(files);
+        if job.wants_drive {
+            match self.drive_target() {
+                Ok(drive) => job.drive = Some(drive),
+                Err(why) => job.problems.push(format!("Nothing was uploaded: {why}")),
+            }
+        }
+        self.run_finalize(job);
+    }
+
+    /// The copy has stopped, so an import that is still running can end.
     fn finish_finalize(&mut self, report: ReplicationReport) {
         let (Some(session), Some(library)) = (&self.session, &self.library) else {
             return;
         };
-        let flushed = library.sidecars_flushed();
+        let keep = session.keep.clone();
+        let mut problems = vec![];
+        for failure in &report.failures {
+            let is_chosen = failure.source.as_ref().is_none_or(|s| keep.contains(s));
+            if is_chosen {
+                let name = failure
+                    .source
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                problems.push(format!("{name}: {}", failure.error));
+            }
+        }
         // From every run of this import, not just the last: it may have been resumed.
         let replicas = library.replicas.clone();
-        let keep = session.keep.clone();
-        let destination = session.destination.clone();
-        let planned = session.planned.clone();
-        let local_targets = session.local_targets;
-        let drive = session.drive.clone();
-        let list = self.imports.files_path(session.id);
+        let copies = {
+            let facts = session.facts.lock().unwrap_or_else(PoisonError::into_inner);
+            replicas
+                .iter()
+                .map(|replica| SavedCopy {
+                    replica: replica.clone(),
+                    facts: facts.get(replica.source()).cloned().unwrap_or_default(),
+                })
+                .collect()
+        };
+        self.run_finalize(FinalizeJob {
+            copies,
+            removable: replicas,
+            kept_photos: library.photos_among(&keep),
+            keep,
+            destination: session.destination.clone(),
+            local_targets: session.local_targets,
+            wants_drive: session.drive.is_some(),
+            drive: session.drive.clone(),
+            log: self.imports.proofs_path(session.id),
+            problems,
+        });
+    }
+
+    /// In the background: takes back what wasn't chosen, sends what was to Google Drive,
+    /// and records the result.
+    fn run_finalize(&self, job: FinalizeJob) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        let flushed = library.sidecars_flushed();
         let history_path = self.paths.history.clone();
         let remover = self.remover;
-        let kept_photos = library
-            .photos
-            .iter()
-            .filter(|photo| photo.files.iter().any(|file| keep.contains(file)))
-            .count();
         let out = self.outbox();
         let (progress_tx, progress) = crossbeam_channel::unbounded();
         {
@@ -1339,112 +1579,10 @@ impl IngotApp {
         std::thread::spawn(move || {
             // A sidecar still being written can't reappear after its copy has gone.
             let _ = flushed.recv();
-            let mut result = FinalizeResult {
-                kept_photos,
-                ..Default::default()
-            };
-            for failure in &report.failures {
-                let is_chosen = failure.source.as_ref().is_none_or(|s| keep.contains(s));
-                if is_chosen {
-                    let name = failure
-                        .source
-                        .as_deref()
-                        .and_then(Path::file_name)
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    result.problems.push(format!("{name}: {}", failure.error));
-                }
-            }
-
-            let plan = plan_removal(&replicas, &keep);
-            result.already_there = plan.already_there.len();
-            let removal = remover(&plan);
-            result.sidecars_trashed = removal.sidecars_trashed.len();
-            for (path, why) in &removal.failures {
-                result.problems.push(format!("{}: {why}", path.display()));
-            }
-            result.trashed = removal.trashed;
-
-            // What opening this import again will show.
-            let trashed: HashSet<&PathBuf> = result.trashed.iter().collect();
-            let kept: Vec<PathBuf> = replicas
-                .iter()
-                .filter(|replica| replica.target() == PRIMARY && keep.contains(replica.source()))
-                .filter_map(|replica| match replica.location() {
-                    ReplicaLocation::Local(path) if !trashed.contains(path) => Some(path.clone()),
-                    _ => None,
-                })
-                .collect();
-            if let Err(err) = save_files(&list, &kept) {
-                result.problems.push(format!("Import list: {err}"));
-            }
-
-            let mut uploaded: HashSet<PathBuf> = HashSet::new();
-            let uses_drive = drive.is_some();
-            if let Some(drive) = drive {
-                let mut files = vec![];
-                for replica in &replicas {
-                    let ReplicaLocation::Local(local) = replica.location() else {
-                        continue;
-                    };
-                    if replica.target() != PRIMARY || !keep.contains(replica.source()) {
-                        continue;
-                    }
-                    let Ok(relative) = local.strip_prefix(&destination) else {
-                        result.problems.push(format!(
-                            "{} is outside the destination, so it wasn't uploaded",
-                            local.display()
-                        ));
-                        continue;
-                    };
-                    files.push(UploadFile {
-                        info: FileInfo {
-                            source: replica.source().to_path_buf(),
-                            relative: relative.to_path_buf(),
-                            modified: planned.get(replica.source()).and_then(|f| f.modified),
-                            src_hash: replica.hash(),
-                        },
-                        local: local.clone(),
-                    });
-                }
-                let upload = upload_blocking(drive, files, Some(progress_tx));
-                for replica in &upload.verified {
-                    uploaded.insert(replica.source().to_path_buf());
-                }
-                result.uploaded = upload.verified.len();
-                for failure in &upload.failures {
-                    result.problems.push(failure.error.to_string());
-                }
-            } else {
-                drop(progress_tx);
-            }
-
-            // Only what was kept, and only once it is everywhere it should be.
-            let mut reached: HashMap<&Path, usize> = HashMap::new();
-            for replica in &replicas {
-                if matches!(replica.location(), ReplicaLocation::Local(_)) {
-                    *reached.entry(replica.source()).or_default() += 1;
-                }
-            }
-            let done: Vec<_> = reached
-                .iter()
-                .filter(|(source, count)| {
-                    **count >= local_targets
-                        && keep.contains(**source)
-                        && (!uses_drive || uploaded.contains(**source))
-                })
-                .filter_map(|(source, _)| planned.get(*source))
-                .map(|file| file.duplicate_key.clone())
-                .collect();
-            match ImportHistory::open(history_path) {
-                Ok(mut history) => {
-                    if let Err(err) = history.record(done) {
-                        result.problems.push(format!("Import history: {err}"));
-                    }
-                }
-                Err(err) => result.problems.push(format!("Import history: {err}")),
-            }
-            out.send(Msg::Finalized(result));
+            out.send(match finalize(job, history_path, remover, progress_tx) {
+                Ok(result) => Msg::Finalized(result),
+                Err(why) => Msg::FinalizeFailed(why),
+            });
         });
     }
 
@@ -1486,7 +1624,7 @@ impl IngotApp {
                     self.cards = cards;
                     self.gdrive_available = gdrive;
                 }
-                Msg::Listed(listed) => self.show_listed(listed),
+                Msg::Listed(listed) => self.show_listed(*listed),
                 Msg::ListingFailed(problem) => {
                     let why = match problem {
                         ListingProblem::Unusable(why) => why,
@@ -1620,17 +1758,46 @@ impl IngotApp {
                     if let Some(library) = &mut self.library {
                         library.forget_trashed(&result.trashed);
                     }
-                    if let Some(session) = &mut self.session {
+                    let reopened = self.reopened.take().map(|reopened| reopened.import.id);
+                    let running = self.session.as_mut().map(|session| {
                         session.phase = Phase::Finalized;
-                        let (id, kept) = (session.id, result.kept_photos);
-                        if let Err(err) = self.imports.update(id, |entry| {
-                            entry.photos = kept;
+                        session.id
+                    });
+                    if let Some(id) = running.or(reopened)
+                        && let Err(err) = self.imports.update(id, |entry| {
+                            entry.photos = result.kept_photos;
                             entry.finalized = true;
-                        }) {
-                            self.status = Some(format!("Could not save the import list: {err}"));
+                        })
+                    {
+                        self.status = Some(format!("Could not save the import list: {err}"));
+                    }
+                    if let Some(id) = reopened {
+                        // What was on screen were the copies themselves, and some have gone.
+                        let import = self.imports.entries.iter().find(|entry| entry.id == id);
+                        match import.cloned() {
+                            Some(import) if result.kept_photos > 0 => self.open_past(import),
+                            _ => self.close_folder(None),
                         }
                     }
                     self.finalize_result = Some(result);
+                }
+                Msg::FinalizeFailed(why) => {
+                    if let Some(library) = &mut self.library {
+                        library.sidecar_keep = None;
+                        library.warn(format!("Not finalized, and nothing was removed: {why}"));
+                    }
+                    if let Some(session) = &mut self.session {
+                        session.phase = Phase::Stopped;
+                    }
+                    if let Some(reopened) = &mut self.reopened {
+                        reopened.finalizing = false;
+                    }
+                    self.say("Not finalized. Nothing was removed.");
+                }
+                Msg::Warning(why) => {
+                    if let Some(library) = &self.library {
+                        library.warn(why);
+                    }
                 }
                 Msg::ExportProgress(done) => {
                     if let Some(export) = &mut self.export {
@@ -1717,7 +1884,8 @@ impl IngotApp {
                     .is_some_and(|library| library.import_counts().pending() > 0),
                 Phase::Finalized | Phase::Stopped => false,
             });
-        copying || self.export.is_some()
+        let finalizing = self.reopened.as_ref().is_some_and(|r| r.finalizing);
+        copying || finalizing || self.export.is_some()
     }
 
     fn set_view(&mut self, view: View) {
@@ -2215,19 +2383,13 @@ impl IngotApp {
         });
     }
 
-    /// Asks before closing in the middle of something, or before an import is finalized.
+    /// Asks before closing in the middle of something. An import that only waits for
+    /// Finalize can be closed freely: it can be opened again and finalized then.
     fn handle_close(&mut self, ctx: &egui::Context) {
         if !ctx.input(|input| input.viewport().close_requested()) {
             return;
         }
-        let unfinished = self.session.as_ref().is_some_and(|session| {
-            session.phase != Phase::Finalized
-                && self
-                    .library
-                    .as_ref()
-                    .is_some_and(|library| library.import_counts().copied > 0)
-        });
-        if !self.quit_confirmed && (self.is_busy() || unfinished) {
+        if !self.quit_confirmed && self.is_busy() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.quit_dialog = true;
         }
@@ -2399,13 +2561,19 @@ impl IngotApp {
                         let Some(counts) = counts else {
                             return;
                         };
-                        let finalize = match phase {
-                            Some(Phase::Copying | Phase::Stopped) => Some("Finalize import"),
-                            Some(Phase::Finalizing) => Some("Finalizing…"),
+                        let finalizing = match (phase, &self.reopened) {
+                            (Some(Phase::Copying | Phase::Stopped), _) => Some(false),
+                            (Some(Phase::Finalizing), _) => Some(true),
+                            (None, Some(reopened)) => Some(reopened.finalizing),
                             _ => None,
                         };
-                        if let Some(label) = finalize {
-                            let enabled = matches!(phase, Some(Phase::Copying | Phase::Stopped));
+                        if let Some(finalizing) = finalizing {
+                            let enabled = !finalizing;
+                            let label = if finalizing {
+                                "Finalizing…"
+                            } else {
+                                "Finalize import"
+                            };
                             if ui
                                 .add_enabled_ui(enabled, |ui| {
                                     button(ui, label, ButtonKind::Primary)
@@ -2439,8 +2607,7 @@ impl IngotApp {
                             }
                             _ => {}
                         }
-                        // Only copies made while Ingot is open come with the proof that
-                        // removing them takes.
+                        // An import that was opened again has Finalize for this.
                         if self.session.is_some()
                             && ui
                                 .add_enabled_ui(counts.rejects > 0, |ui| {
@@ -2509,7 +2676,9 @@ impl IngotApp {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     let phase = self.session.as_ref().map(|session| session.phase);
-                    let running = matches!(phase, Some(Phase::Finalizing | Phase::Stopping { .. }))
+                    let reopened = self.reopened.as_ref().map(|r| r.finalizing);
+                    let running = reopened == Some(true)
+                        || matches!(phase, Some(Phase::Finalizing | Phase::Stopping { .. }))
                         || (phase == Some(Phase::Copying) && counts.pending() > 0);
                     let (dot, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
                     ui.painter().circle_filled(
@@ -2525,6 +2694,10 @@ impl IngotApp {
                         (_, Some(Phase::Stopped)) => "Stopped".to_string(),
                         (_, Some(Phase::Copying)) if running => "Ingesting".to_string(),
                         (_, Some(Phase::Copying)) => "Copied, choose and finalize".to_string(),
+                        _ if reopened == Some(true) => "Finalizing".to_string(),
+                        _ if reopened == Some(false) => {
+                            "Not finalized yet, choose and finalize".to_string()
+                        }
                         _ => match &self.browse {
                             Some(Browse {
                                 import: Some(_), ..
@@ -2917,7 +3090,11 @@ impl IngotApp {
                         .on_hover_text(format!(
                             "{}\n{}Right-click for more",
                             entry.destination.display(),
-                            if entry.finalized { "Finalized\n" } else { "" }
+                            if entry.finalized {
+                                "Finalized\n"
+                            } else {
+                                "Not finalized yet\n"
+                            }
                         ));
                         let is_open = Some(entry.id) == current;
                         if response.double_clicked() && is_open {
@@ -4560,45 +4737,60 @@ impl IngotApp {
         let Some(library) = &self.library else {
             return;
         };
-        let keep = library.files_to_keep(keep_unflagged);
-        let plan = plan_removal(&library.replicas, &keep);
+        let files = library.files_to_keep(keep_unflagged);
+        let kept_photos = library.photos_among(&files);
+        let reopened = self.reopened.as_ref();
+        let plan = match reopened {
+            Some(reopened) => plan_removal(&reopened.removable, &reopened.sources_of(&files)),
+            None => plan_removal(&library.replicas, &files),
+        };
         let removals = plan.paths();
         let already_there = plan.already_there.len();
-        let kept_photos = library
-            .photos
-            .iter()
-            .filter(|photo| photo.files.iter().any(|file| keep.contains(file)))
-            .count();
         let unread = library
             .photos
             .iter()
             .flat_map(|photo| photo.files.iter())
-            .filter(|file| !keep.contains(*file) && !library.is_copied(file))
+            .filter(|file| !files.contains(*file) && !library.is_copied(file))
             .count();
-        let drive = self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.drive.is_some());
+        let drive = match (&self.session, reopened) {
+            (Some(session), _) => session.drive.is_some(),
+            (None, Some(reopened)) => reopened.import.gdrive,
+            _ => false,
+        };
+        let (kept, going, stopped) = (
+            kept_photos.to_string(),
+            removals.len().to_string(),
+            unread.to_string(),
+        );
+        let mut stats = vec![
+            (kept, "photos kept", INK),
+            (going, "copies to Trash", REJECT),
+        ];
+        // Nothing is being copied any more in an import that was opened again.
+        if reopened.is_none() {
+            stats.push((stopped, "copies stopped", INK));
+        }
         let mut close = false;
         let mut confirm = false;
         let dialog = egui::Modal::new(egui::Id::unique("finalize")).show(ctx, |ui| {
             ui.set_width(520.0);
             ui.label(RichText::new("Finalize import").size(17.0).strong().color(INK));
             ui.label(
-                RichText::new("Keep your picks, take back the rest, and finish the copy.")
-                    .color(INK_3)
-                    .size(12.0),
+                RichText::new(if reopened.is_none() {
+                    "Keep your picks, take back the rest, and finish the copy."
+                } else {
+                    "Keep your picks and take back the rest."
+                })
+                .color(INK_3)
+                .size(12.0),
             );
             ui.add_space(10.0);
-            big_stats(
-                ui,
-                &[
-                    (kept_photos.to_string(), "photos kept", INK),
-                    (removals.len().to_string(), "copies to Trash", REJECT),
-                    (unread.to_string(), "copies stopped", INK),
-                ],
-            );
+            big_stats(ui, &stats);
             ui.add_space(8.0);
+            for note in reopened.iter().flat_map(|reopened| &reopened.notes) {
+                ui.label(RichText::new(note).color(INK_2));
+                ui.add_space(4.0);
+            }
             ui.checkbox(&mut keep_unflagged, "Also keep unflagged photos");
             if kept_photos == 0 {
                 ui.label(
@@ -4984,33 +5176,28 @@ impl IngotApp {
         if !self.quit_dialog {
             return;
         }
-        let mut reasons = vec![];
-        if self.is_busy() {
-            reasons.push(if self.export.is_some() {
-                "Photos are still being exported."
-            } else {
-                "Photos are still being copied."
-            });
-        }
-        let unfinished = self
+        let copying = self
             .session
             .as_ref()
-            .is_some_and(|session| session.phase != Phase::Finalized);
-        if unfinished {
-            reasons.push(
-                "This import isn't finalized. Your picks and ratings are saved, and you can open it again from the list. Only Finalize can take back the copies you didn't pick, and it can't do that after closing.",
-            );
-        }
+            .is_some_and(|session| session.phase == Phase::Copying);
+        let reason = if !self.is_busy() {
+            // It finished while the question was up.
+            self.quit_dialog = false;
+            return;
+        } else if self.export.is_some() {
+            "Photos are still being exported."
+        } else if copying {
+            "Photos are still being copied. What has been copied is safe, and you can open this import again to keep choosing. For the rest you'd have to import the card again."
+        } else {
+            "This import is still being finished. You can open it again and finalize it then."
+        };
         let (mut stay, mut quit) = (false, false);
         let dialog = egui::Modal::new(egui::Id::unique("quit")).show(ctx, |ui| {
             ui.set_width(440.0);
             ui.label(RichText::new("Quit Ingot?").size(17.0).strong().color(INK));
             ui.add_space(8.0);
-            for reason in &reasons {
-                ui.label(RichText::new(*reason).color(INK_2));
-                ui.add_space(4.0);
-            }
-            ui.add_space(8.0);
+            ui.label(RichText::new(reason).color(INK_2));
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 stay = button(ui, "Keep working", ButtonKind::Primary).clicked();
                 quit = button(ui, "Quit anyway", ButtonKind::Danger).clicked();
@@ -5021,7 +5208,7 @@ impl IngotApp {
             self.quit_confirmed = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if stay || quit || reasons.is_empty() {
+        if stay || quit {
             self.quit_dialog = false;
         }
     }
@@ -5761,11 +5948,13 @@ fn list_photos(
 ) -> Result<Listed, ListingProblem> {
     let mut engine = Engine::new(config);
     let mut already_imported = HashSet::new();
-    let mut found = HashMap::new();
+    let mut known = Known::default();
     let mut own_copies = false;
+    let mut past: Vec<SavedCopy> = vec![];
     let place = match &listing {
         Listing::Import { source, .. } => source,
-        Listing::Folder(folder) | Listing::Past { folder, .. } => folder,
+        Listing::Folder(folder) => folder,
+        Listing::Past { import, .. } => &import.destination,
     };
     if !place.is_dir() {
         return Err(ListingProblem::Unusable(format!(
@@ -5791,15 +5980,29 @@ fn list_photos(
         Listing::Folder(folder) => {
             engine.scan_names(folder, &ScanOptions::default());
         }
-        Listing::Past { list, folder } => match read_files(list) {
-            Some(files) if !files.is_empty() => {
+        Listing::Past { log, import } => {
+            let copies = read_proofs(log)
+                .map_err(|err| ListingProblem::Unusable(err.to_string()))?
+                .unwrap_or_default();
+            if copies.is_empty() {
+                // Made before the copies were noted. The folder may well hold photos that
+                // aren't Ingot's, so nothing is written there.
+                engine.scan_names(&import.destination, &ScanOptions::default());
+            } else {
+                known = known_about(&copies);
+                let mut files: Vec<PathBuf> = copies
+                    .iter()
+                    .filter(|copy| copy.replica.target() == PRIMARY)
+                    .filter_map(|copy| Some(copy.local_path()?.to_path_buf()))
+                    .collect();
+                // The same photo twice on the card shares one copy.
+                files.sort();
+                files.dedup();
                 engine.scan_file_list(&files);
                 own_copies = true;
+                past = copies;
             }
-            // Made before lists were kept. The folder may well hold photos that aren't
-            // Ingot's, so nothing is written there.
-            _ => engine.scan_names(folder, &ScanOptions::default()),
-        },
+        }
     }
 
     let importing = matches!(listing, Listing::Import { .. });
@@ -5824,7 +6027,7 @@ fn list_photos(
                 if (seen.is_empty() || seen.contains(&sidecar_path(photo)))
                     && let Some(record) = read_sidecar(photo)
                 {
-                    found.insert(key.clone(), record);
+                    known.sidecars.insert(key.clone(), record);
                 }
             }
         }
@@ -5861,14 +6064,171 @@ fn list_photos(
             });
         }
     }
+    let reopened = match listing {
+        Listing::Past { log, import } if own_copies && !import.finalized => {
+            let shown: HashSet<PathBuf> = {
+                let scan = engine
+                    .scan_response
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
+                scan.file_meta.keys().cloned().collect()
+            };
+            Some(Reopened::new(import, &log, past, &shown))
+        }
+        _ => None,
+    };
     Ok(Listed {
         engine: Arc::new(engine),
         already_imported,
-        found,
+        known,
         own_copies,
+        reopened,
         ignored,
         errors,
     })
+}
+
+/// What an import's log says about its photos.
+fn known_about(copies: &[SavedCopy]) -> Known {
+    let mut known = Known::default();
+    let mut elsewhere: HashMap<&Path, Vec<PathBuf>> = HashMap::new();
+    for copy in copies {
+        if copy.replica.target() != PRIMARY
+            && let Some(path) = copy.local_path()
+            && path.exists()
+        {
+            let others = elsewhere.entry(copy.replica.source()).or_default();
+            others.push(path.to_path_buf());
+        }
+    }
+    for copy in copies {
+        let Some(path) = copy.local_path() else {
+            continue;
+        };
+        if copy.replica.target() != PRIMARY {
+            continue;
+        }
+        if let Some(key) = &copy.facts.decided_as {
+            let keys = known.decided_as.entry(path.to_path_buf()).or_default();
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+        if let Some(others) = elsewhere.remove(copy.replica.source()) {
+            let copies = known.other_copies.entry(path.to_path_buf()).or_default();
+            copies.extend(others);
+        }
+    }
+    known
+}
+
+/// Moves every copy that isn't of a file in `keep` to the Trash, and notes the outcome.
+fn take_back(
+    replicas: &[VerifiedReplica],
+    keep: &HashSet<PathBuf>,
+    remover: Remover,
+    result: &mut FinalizeResult,
+) {
+    let plan = plan_removal(replicas, keep);
+    result.already_there = plan.already_there.len();
+    let removal = remover(&plan);
+    result.sidecars_trashed = removal.sidecars_trashed.len();
+    for (path, why) in &removal.failures {
+        result.problems.push(format!("{}: {why}", path.display()));
+    }
+    result.trashed = removal.trashed;
+}
+
+/// The end of an import. An error means nothing was removed or recorded.
+fn finalize(
+    mut job: FinalizeJob,
+    history_path: PathBuf,
+    remover: Remover,
+    progress: crossbeam_channel::Sender<ReplicationEvent>,
+) -> Result<FinalizeResult, String> {
+    // Again, though a reopened import did this when it opened: another one may have run
+    // since.
+    leave_shared(&mut job.removable, &job.log).map_err(io_err)?;
+    let keep = &job.keep;
+    let mut result = FinalizeResult {
+        kept_photos: job.kept_photos,
+        problems: job.problems,
+        ..Default::default()
+    };
+    take_back(&job.removable, keep, remover, &mut result);
+
+    // What opening this import again will show.
+    let trashed: HashSet<&Path> = result.trashed.iter().map(PathBuf::as_path).collect();
+    let mut kept = job.copies;
+    kept.retain(|copy| {
+        keep.contains(copy.replica.source())
+            && copy
+                .local_path()
+                .is_some_and(|path| !trashed.contains(path))
+    });
+    if let Err(err) = write_proofs(&job.log, &kept) {
+        result.problems.push(format!("Import list: {err}"));
+    }
+
+    let mut uploaded: HashSet<PathBuf> = HashSet::new();
+    if let Some(drive) = job.drive {
+        let mut files = vec![];
+        for copy in &kept {
+            let Some(local) = copy.local_path() else {
+                continue;
+            };
+            if copy.replica.target() != PRIMARY {
+                continue;
+            }
+            let Ok(relative) = local.strip_prefix(&job.destination) else {
+                result.problems.push(format!(
+                    "{} is outside the destination, so it wasn't uploaded",
+                    local.display()
+                ));
+                continue;
+            };
+            files.push(UploadFile {
+                info: FileInfo {
+                    source: copy.replica.source().to_path_buf(),
+                    relative: relative.to_path_buf(),
+                    modified: copy.facts.modified,
+                    src_hash: copy.replica.hash(),
+                },
+                local: local.to_path_buf(),
+            });
+        }
+        let upload = upload_blocking(drive, files, Some(progress));
+        for replica in &upload.verified {
+            uploaded.insert(replica.source().to_path_buf());
+        }
+        result.uploaded = upload.verified.len();
+        for failure in &upload.failures {
+            result.problems.push(failure.error.to_string());
+        }
+    }
+
+    // Only what was kept, and only once it is everywhere it should be.
+    // By target, since a resumed import can reach the same one twice.
+    let mut reached: HashMap<&Path, HashSet<TargetId>> = HashMap::new();
+    for copy in &kept {
+        let targets = reached.entry(copy.replica.source()).or_default();
+        targets.insert(copy.replica.target());
+    }
+    let done: HashMap<&Path, &DuplicateKey> = kept
+        .iter()
+        .filter(|copy| {
+            let source = copy.replica.source();
+            reached[source].len() >= job.local_targets
+                && (!job.wants_drive || uploaded.contains(source))
+        })
+        .filter_map(|copy| Some((copy.replica.source(), copy.facts.duplicate_key.as_ref()?)))
+        .collect();
+    let recorded = ImportHistory::open(history_path)
+        .and_then(|mut history| history.record(done.into_values().cloned()));
+    if let Err(err) = recorded {
+        result.problems.push(format!("Import history: {err}"));
+    }
+    Ok(result)
 }
 
 /// Why `needed` bytes won't fit on every destination, or `None` if they will. Two
@@ -6801,6 +7161,7 @@ mod tests {
         harness.state_mut().open_import(id);
         wait_until(&mut harness, "the import", |app| app.library.is_some());
         assert_eq!(harness.state().library.as_ref().unwrap().photos.len(), 3);
+        assert!(harness.state().reopened.is_some());
     }
 
     #[test]
@@ -6816,7 +7177,9 @@ mod tests {
             name: "Old".into(),
             destination: folder.clone(),
             photos: 1,
-            finalized: true,
+            finalized: false,
+            second_copy: None,
+            gdrive: false,
         };
         harness.state_mut().imports.add(entry).unwrap();
         harness.state_mut().open_import(5);
@@ -6829,6 +7192,8 @@ mod tests {
         assert!(!library.auto_advance);
         library.sidecars_flushed().recv().unwrap();
         assert!(!folder.join("A.xmp").exists());
+        // Without proofs there is nothing Finalize may take back.
+        assert!(harness.state().reopened.is_none());
 
         // How the photographer works carries over to the next folder.
         harness.state_mut().open_folder(fixture());
@@ -6975,15 +7340,15 @@ mod tests {
     }
 
     #[test]
-    fn closing_before_finalize_asks_first() {
+    fn quitting_asks_only_while_something_is_running() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut harness = imported(&tmp, &tmp.path().join("photos"));
-        wait_until(&mut harness, "the copy", all_copied);
+        let mut harness = imported_on_card_at(&tmp, &tmp.path().join("photos"), 1_000_000);
+        assert!(harness.state().is_busy());
         harness.state_mut().quit_dialog = true;
         for _ in 0..4 {
             harness.step();
         }
-        harness.get_by_label_contains("isn't finalized");
+        harness.get_by_label_contains("still being copied");
         harness.get_by_label("Keep working").click();
         harness.step();
         harness.step();
@@ -7001,6 +7366,322 @@ mod tests {
         }
         assert!(harness.state().finalize.is_none() && !harness.state().quit_dialog);
         assert_eq!(phase(&harness), Phase::Copying);
+
+        // Once everything is copied there is nothing to lose: Finalize can wait.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut harness = imported(&tmp, &tmp.path().join("photos"));
+        wait_until(&mut harness, "the copy", all_copied);
+        assert!(!harness.state().is_busy());
+    }
+
+    /// Starts Ingot again and opens the first import on the list.
+    fn reopened(tmp: &TempDir) -> Harness<'static, IngotApp> {
+        let mut harness = harness(tmp, None);
+        harness.state_mut().remover = delete_for_test;
+        let id = harness.state().imports.entries[0].id;
+        harness.state_mut().open_import(id);
+        wait_until(&mut harness, "the import", |app| app.library.is_some());
+        harness
+    }
+
+    fn finalize_again(harness: &mut Harness<'static, IngotApp>, keep_unflagged: bool) {
+        assert!(harness.state().reopened.is_some());
+        harness.state_mut().confirm_finalize(keep_unflagged);
+        assert!(harness.state().is_busy());
+        wait_until(harness, "finalize", |app| {
+            app.finalize_result.is_some() && !app.scanning
+        });
+    }
+
+    #[test]
+    fn an_import_closed_before_finalize_can_be_finalized_after_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dest, second) = (tmp.path().join("photos"), tmp.path().join("backup"));
+        // Not part of the import, so never to be touched.
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::copy(fixture().join("IMG_1868.JPG"), dest.join("OTHER.JPG")).unwrap();
+        {
+            let mut harness = harness(&tmp, None);
+            let form = &mut harness.state_mut().form;
+            form.rename = true;
+            form.template = "trip-{seq:3}".to_string();
+            form.second_copy = second.display().to_string();
+            form.destination = dest.display().to_string();
+            harness.state_mut().choose_source(fixture());
+            wait_until(&mut harness, "start", |app| app.session.is_some());
+            pick(&mut harness, "IMG_1800.CR2");
+            wait_until(&mut harness, "the copy", all_copied);
+            harness.state_mut().shut_down();
+        }
+        assert_eq!((files_in(&dest).len(), files_in(&second).len()), (5, 4));
+        // The pick has to be found by the photo's name on the card, not only in a sidecar.
+        for dir in [&dest, &second] {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                if entry.path().extension().is_some_and(|e| e == "xmp") {
+                    std::fs::remove_file(entry.path()).unwrap();
+                }
+            }
+        }
+
+        let mut harness = reopened(&tmp);
+        let library = harness.state().library.as_ref().unwrap();
+        assert_eq!(library.photos.len(), 3);
+        assert_eq!(library.import_counts().picks, 1);
+        let picked = library
+            .photos
+            .iter()
+            .find(|photo| library.decisions(&photo.key).1 == TriageState::Accepted)
+            .unwrap()
+            .clone();
+        assert_eq!(picked.files.len(), 2);
+
+        // A rating given now reaches the second copy too.
+        focus_on(&mut harness, &picked.name);
+        let library = harness.state_mut().library.as_mut().unwrap();
+        library.rate(5, false);
+        library.sidecars_flushed().recv().unwrap();
+        let sidecar = Path::new(&picked.name).with_extension("xmp");
+        for dir in [&dest, &second] {
+            let record = read_sidecar(&dir.join(&sidecar)).unwrap();
+            assert_eq!((record.rating, record.state), (5, TriageState::Accepted));
+        }
+
+        // The window says what will go before anything does.
+        harness.state_mut().finalize = Some(FinalizeDialog {
+            keep_unflagged: false,
+        });
+        for _ in 0..4 {
+            harness.step();
+        }
+        harness.get_by_label("4");
+        harness.get_by_label("copies to Trash");
+        harness.state_mut().finalize = None;
+        finalize_again(&mut harness, false);
+
+        let mut kept: Vec<String> = picked
+            .files
+            .iter()
+            .map(|file| file.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        kept.sort();
+        assert_eq!(files_in(&second), kept);
+        kept.insert(0, "OTHER.JPG".to_string());
+        assert_eq!(files_in(&dest), kept);
+        assert_eq!(files_in(&fixture()).len(), 4);
+
+        let app = harness.state();
+        let result = app.finalize_result.as_ref().unwrap();
+        assert_eq!((result.kept_photos, result.trashed.len()), (1, 4));
+        assert!(result.problems.is_empty(), "{:?}", result.problems);
+        let entry = &app.imports.entries[0];
+        assert!(entry.finalized);
+        assert_eq!(entry.photos, 1);
+        // What is on screen is what is left, and it can't be finalized twice.
+        assert_eq!(app.library.as_ref().unwrap().photos.len(), 1);
+        assert!(app.reopened.is_none());
+
+        // Only what was kept counts as imported.
+        let history = std::fs::read_to_string(tmp.path().join("history.jsonl")).unwrap();
+        assert_eq!(history.lines().count(), 2);
+        assert!(history.to_lowercase().contains("img_1800"));
+    }
+
+    #[test]
+    fn a_reopened_import_leaves_what_another_import_counts_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("photos");
+        {
+            let mut harness = imported(&tmp, &dest);
+            pick(&mut harness, "IMG_1939.CR2");
+            wait_until(&mut harness, "the copy", all_copied);
+            harness.state_mut().shut_down();
+        }
+        // The same card imported again to the same place. It finds everything there.
+        {
+            let mut harness = imported(&tmp, &dest);
+            wait_until(&mut harness, "the copy", all_copied);
+            harness.state_mut().shut_down();
+        }
+        let mut harness = reopened(&tmp);
+        finalize_again(&mut harness, false);
+        assert_eq!(files_in(&dest).len(), 4);
+        let result = harness.state().finalize_result.clone().unwrap();
+        assert_eq!((result.trashed.len(), result.already_there), (0, 3));
+    }
+
+    #[test]
+    fn a_reopened_import_touches_nothing_it_cannot_show() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dest, second) = (tmp.path().join("photos"), tmp.path().join("backup"));
+        {
+            let mut harness = harness(&tmp, None);
+            harness.state_mut().form.second_copy = second.display().to_string();
+            harness.state_mut().form.destination = dest.display().to_string();
+            harness.state_mut().choose_source(fixture());
+            wait_until(&mut harness, "start", |app| app.session.is_some());
+            pick(&mut harness, "IMG_1939.CR2");
+            wait_until(&mut harness, "the copy", all_copied);
+            harness.state_mut().shut_down();
+        }
+        // Lost from the first disk, so the second copy is the only one left.
+        std::fs::remove_file(dest.join("IMG_1868.JPG")).unwrap();
+        let mut harness = reopened(&tmp);
+        finalize_again(&mut harness, false);
+        assert_eq!(files_in(&dest), ["IMG_1939.CR2"]);
+        assert_eq!(files_in(&second), ["IMG_1868.JPG", "IMG_1939.CR2"]);
+    }
+
+    #[test]
+    fn a_second_disk_that_is_not_connected_is_said_and_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dest, second) = (tmp.path().join("photos"), tmp.path().join("backup"));
+        {
+            let mut harness = harness(&tmp, None);
+            harness.state_mut().form.second_copy = second.display().to_string();
+            harness.state_mut().form.destination = dest.display().to_string();
+            harness.state_mut().choose_source(fixture());
+            wait_until(&mut harness, "start", |app| app.session.is_some());
+            pick(&mut harness, "IMG_1939.CR2");
+            wait_until(&mut harness, "the copy", all_copied);
+            harness.state_mut().shut_down();
+        }
+        let away = tmp.path().join("unplugged");
+        std::fs::rename(&second, &away).unwrap();
+        let mut harness = reopened(&tmp);
+        harness.state_mut().finalize = Some(FinalizeDialog {
+            keep_unflagged: false,
+        });
+        for _ in 0..4 {
+            harness.step();
+        }
+        harness.get_by_label_contains("isn't connected");
+        harness.state_mut().finalize = None;
+        finalize_again(&mut harness, false);
+        assert_eq!(files_in(&dest), ["IMG_1939.CR2"]);
+        assert_eq!(files_in(&away).len(), 4);
+    }
+
+    #[test]
+    fn a_reopened_import_sends_drive_only_what_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dest, drive_root) = (tmp.path().join("photos"), tmp.path().join("drive"));
+        let drive = || -> Arc<dyn ReplicationTarget> {
+            Arc::new(LocalTarget::new(
+                TargetId(DRIVE_TARGET_ID),
+                Target {
+                    root: drive_root.clone(),
+                    kind: TargetKind::Network,
+                    write_permits: 2,
+                },
+            ))
+        };
+        {
+            let mut harness = harness(&tmp, None);
+            harness.state_mut().drive_override = Some(drive());
+            harness.state_mut().form.gdrive = true;
+            harness.state_mut().form.destination = dest.display().to_string();
+            harness.state_mut().choose_source(fixture());
+            wait_until(&mut harness, "start", |app| app.session.is_some());
+            pick(&mut harness, "IMG_1939.CR2");
+            wait_until(&mut harness, "the copy", all_copied);
+            harness.state_mut().shut_down();
+        }
+        // Not signed in any more: said before, and nothing counts as finished.
+        let harness_without = reopened(&tmp);
+        let notes = &harness_without.state().reopened.as_ref().unwrap().notes;
+        assert!(notes.iter().any(|note| note.contains("Google Drive")));
+        drop(harness_without);
+
+        let mut harness = harness(&tmp, None);
+        harness.state_mut().remover = delete_for_test;
+        harness.state_mut().drive_override = Some(drive());
+        let id = harness.state().imports.entries[0].id;
+        harness.state_mut().open_import(id);
+        wait_until(&mut harness, "the import", |app| app.library.is_some());
+        assert!(files_in(&drive_root).is_empty());
+        finalize_again(&mut harness, false);
+        assert_eq!(files_in(&drive_root), ["IMG_1939.CR2"]);
+        assert_eq!(files_in(&dest), ["IMG_1939.CR2"]);
+    }
+
+    #[test]
+    fn finalize_removes_nothing_if_it_cannot_tell_what_is_shared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("photos");
+        let mut harness = imported(&tmp, &dest);
+        pick(&mut harness, "IMG_1939.CR2");
+        wait_until(&mut harness, "the copy", all_copied);
+        let unreadable = tmp.path().join("imports/broken.jsonl");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        harness.state_mut().confirm_finalize(false);
+        wait_until(&mut harness, "the refusal", |app| {
+            app.session.as_ref().unwrap().phase == Phase::Stopped
+        });
+        assert_eq!(files_in(&dest).len(), 4);
+        assert!(!harness.state().imports.entries[0].finalized);
+
+        std::fs::remove_dir(&unreadable).unwrap();
+        finalize(&mut harness, false);
+        assert_eq!(files_in(&dest), ["IMG_1939.CR2"]);
+    }
+
+    #[test]
+    fn a_file_that_missed_its_second_copy_does_not_count_as_imported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let replica = |target| {
+            let root = tmp.path().join("photos");
+            let file = root.join("A.JPG");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(&file, b"photo").unwrap();
+            let log = tmp.path().join("one.jsonl");
+            let hash = "0".repeat(64);
+            let at = r#"{"secs_since_epoch":1000,"nanos_since_epoch":0}"#;
+            let line = format!(
+                r#"{{"source":"/card/A.JPG","target":{target},"copy":{file:?},"size":5,"newly_written":true,"verified_at":{at},"hash":"{hash}","modified":null,"duplicate_key":{{"name":"a.jpg","taken":"2026-01-10T12:00:00","size":5}},"decided_as":null}}"#
+            );
+            std::fs::write(&log, line).unwrap();
+            read_proofs(&log).unwrap().unwrap().remove(0)
+        };
+        let history = tmp.path().join("history.jsonl");
+        let run = |copies: Vec<SavedCopy>| {
+            let job = FinalizeJob {
+                copies,
+                removable: vec![],
+                keep: HashSet::from([PathBuf::from("/card/A.JPG")]),
+                kept_photos: 1,
+                destination: tmp.path().join("photos"),
+                local_targets: 2,
+                wants_drive: false,
+                drive: None,
+                log: tmp.path().join("imports/1.jsonl"),
+                problems: vec![],
+            };
+            let (progress, _events) = crossbeam_channel::unbounded();
+            let result = super::finalize(job, history.clone(), delete_for_test, progress).unwrap();
+            assert!(result.problems.is_empty(), "{:?}", result.problems);
+            std::fs::read_to_string(&history).unwrap_or_default()
+        };
+        // Twice on the first disk, as after a stop and resume, is still one disk.
+        assert_eq!(run(vec![replica(1), replica(1)]), "");
+        assert_eq!(run(vec![replica(1), replica(2)]).lines().count(), 1);
+    }
+
+    #[test]
+    fn picking_one_of_two_identical_photos_keeps_their_shared_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let card = tmp.path().join("card");
+        for folder in ["100CANON", "101CANON"] {
+            std::fs::create_dir_all(card.join(folder)).unwrap();
+            for name in ["IMG_1868.JPG", "IMG_1800.JPG"] {
+                std::fs::copy(fixture().join(name), card.join(folder).join(name)).unwrap();
+            }
+        }
+        let mut harness = imported_from(&tmp, card);
+        harness.state_mut().remover = delete_for_test;
+        assert_eq!(harness.state().library.as_ref().unwrap().photos.len(), 4);
+        pick(&mut harness, "IMG_1868.JPG");
+        finalize(&mut harness, false);
+        assert_eq!(files_in(&tmp.path().join("photos")), ["IMG_1868.JPG"]);
     }
 
     /// How long a frame takes with a big shoot open, printed for comparison:
@@ -7231,7 +7912,21 @@ mod tests {
             harness.state_mut().form.destination = dest.display().to_string();
             harness.state_mut().choose_source(fixture());
             wait_until(&mut harness, "start", |app| app.session.is_some());
-            finalize(&mut harness, true);
+            pick(&mut harness, "IMG_1800.CR2");
+            wait_until(&mut harness, "the copy", all_copied);
+            harness.state_mut().shut_down();
+        }
+        {
+            let mut harness = reopened(&tmp);
+            wait_until(&mut harness, "previews", |app| app.previews_done);
+            shoot(&mut harness, "reopened");
+            harness.state_mut().finalize = Some(FinalizeDialog {
+                keep_unflagged: false,
+            });
+            shoot(&mut harness, "reopened_finalize");
+            harness.state_mut().finalize = None;
+            finalize_again(&mut harness, true);
+            shoot(&mut harness, "reopened_finalized");
             harness.state_mut().shut_down();
         }
         let mut harness = harness(&tmp, None);
