@@ -66,23 +66,38 @@ impl TriageStore {
     }
 
     pub fn set(&mut self, key: TriageKey, record: TriageRecord) -> Result<(), TriageError> {
-        if self.records.get(&key) == Some(&record) {
+        self.set_many([(key, record)])
+    }
+
+    /// Saves several decisions in one write. Flagging a whole shoot at once would
+    /// otherwise open the file thousands of times while the window waits.
+    pub fn set_many(
+        &mut self,
+        records: impl IntoIterator<Item = (TriageKey, TriageRecord)>,
+    ) -> Result<(), TriageError> {
+        let changed: Vec<Line> = records
+            .into_iter()
+            .filter(|(key, record)| self.records.get(key) != Some(record))
+            .map(|(key, record)| Line { key, record })
+            .collect();
+        if changed.is_empty() {
             return Ok(());
+        }
+        let mut text = String::new();
+        for line in &changed {
+            text.push_str(&serde_json::to_string(line)?);
+            text.push('\n');
         }
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let mut line = serde_json::to_string(&Line {
-            key: key.clone(),
-            record: record.clone(),
-        })?;
-        line.push('\n');
         fs::File::options()
             .create(true)
             .append(true)
             .open(&self.path)?
-            .write_all(line.as_bytes())?;
-        self.records.insert(key, record);
+            .write_all(text.as_bytes())?;
+        self.records
+            .extend(changed.into_iter().map(|line| (line.key, line.record)));
         Ok(())
     }
 }
@@ -156,6 +171,56 @@ fn sidecar_contents(record: &TriageRecord) -> String {
     )
 }
 
+fn xml_unescape(text: &str) -> String {
+    // `&amp;` last, or an escaped `&amp;lt;` would turn into `<`.
+    text.replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// The value of an XMP property, written either as an attribute or as an element.
+/// Lightroom and Bridge use both forms.
+fn xmp_property<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    for (open, close) in [
+        (format!("{name}=\""), "\"".to_string()),
+        (format!("<{name}>"), format!("</{name}>")),
+    ] {
+        if let Some(start) = text.find(&open) {
+            let rest = &text[start + open.len()..];
+            return rest.find(&close).map(|end| &rest[..end]);
+        }
+    }
+    None
+}
+
+/// Reads the decisions in a photo's sidecar, from Ingot or another program. `None` if
+/// there is no sidecar or it has no rating, flag or Ingot settings.
+pub fn read_sidecar(photo: &Path) -> Option<TriageRecord> {
+    let text = fs::read_to_string(sidecar_path(photo)).ok()?;
+    let rating = xmp_property(&text, "xmp:Rating")
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .map(|value| value as i32);
+    let pick = xmp_property(&text, "ingot:Pick").map(str::trim);
+    let develop = xmp_property(&text, "ingot:Develop")
+        .and_then(|settings| serde_json::from_str(&xml_unescape(settings)).ok());
+    if rating.is_none() && pick.is_none() && develop.is_none() {
+        return None;
+    }
+    let rating = rating.unwrap_or(0);
+    let state = match pick {
+        Some("1") => TriageState::Accepted,
+        // The standard way to say rejected, which other programs also write.
+        _ if rating < 0 => TriageState::Rejected,
+        _ => TriageState::Pending,
+    };
+    Some(TriageRecord {
+        rating: rating.clamp(0, 5) as u8,
+        state,
+        develop,
+    })
+}
+
 /// Writes a photo's sidecar, swapped in whole so a crash can't leave half of one.
 /// Only ever replaces a sidecar Ingot wrote itself.
 pub fn write_sidecar(photo: &Path, record: &TriageRecord) -> Result<SidecarOutcome, TriageError> {
@@ -224,6 +289,58 @@ mod tests {
             Some(&record(0, TriageState::Rejected))
         );
         assert_eq!(store.get(&key("c")), None);
+    }
+
+    #[test]
+    fn a_sidecar_reads_back_what_was_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let photo = tmp.path().join("IMG_1.CR2");
+        assert_eq!(read_sidecar(&photo), None);
+        for wanted in [
+            record(4, TriageState::Accepted),
+            record(0, TriageState::Rejected),
+            TriageRecord {
+                rating: 2,
+                state: TriageState::Pending,
+                develop: Some(serde_json::json!({"exposure": 1.5, "note": "a<b & \"c\""})),
+            },
+        ] {
+            write_sidecar(&photo, &wanted).unwrap();
+            assert_eq!(read_sidecar(&photo), Some(wanted));
+        }
+    }
+
+    #[test]
+    fn ratings_from_other_programs_are_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let photo = tmp.path().join("IMG_1.CR2");
+        let sidecar = sidecar_path(&photo);
+        fs::write(
+            &sidecar,
+            "<rdf:Description><xmp:Rating>3</xmp:Rating></rdf:Description>",
+        )
+        .unwrap();
+        assert_eq!(read_sidecar(&photo), Some(record(3, TriageState::Pending)));
+        fs::write(&sidecar, "<rdf:Description xmp:Rating=\"-1\"/>").unwrap();
+        assert_eq!(read_sidecar(&photo), Some(record(0, TriageState::Rejected)));
+        fs::write(&sidecar, "<rdf:Description crs:Exposure=\"1\"/>").unwrap();
+        assert_eq!(read_sidecar(&photo), None);
+    }
+
+    #[test]
+    fn a_batch_is_saved_together_and_skips_what_has_not_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("triage.jsonl");
+        let mut store = TriageStore::open(path.clone()).unwrap();
+        let batch = || (0..50).map(|n| (key(&n.to_string()), record(1, TriageState::Accepted)));
+        store.set_many(batch()).unwrap();
+        store.set_many(batch()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 50);
+        let store = TriageStore::open(path).unwrap();
+        assert_eq!(
+            store.get(&key("49")),
+            Some(&record(1, TriageState::Accepted))
+        );
     }
 
     #[test]

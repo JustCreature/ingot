@@ -4,8 +4,8 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -16,21 +16,24 @@ use eframe::egui::{
     StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
 use ingot_core::{
-    AssetKey, DEFAULT_SENSITIVITY, DRIVE_ROOT_FOLDER, DateFolders, DriveConfig, DriveCredentials,
-    DriveTarget, Engine, EngineConfig, ExtensionCase, FileInfo, Fingerprint, ImportHandle,
-    ImportHistory, ImportOptions, ImportQueue, LoadEvent, LocalTarget, NameTemplate, Organize,
-    PlannedFile, RemovalPlan, ReplicaLocation, ReplicationEvent, ReplicationReport,
-    ReplicationTarget, ScanOptions, Selection, SweepReport, Target, TargetId, TargetKind,
-    TriageState, UploadFile, VerifiedReplica, execute_removal, execute_sweep, plan_import,
-    plan_removal, plan_sweep, planned_relative, preview, upload_blocking,
+    AssetKey, CopyFacts, DEFAULT_SENSITIVITY, DRIVE_ROOT_FOLDER, DateFolders, DriveConfig,
+    DriveCredentials, DriveTarget, DuplicateKey, Engine, EngineConfig, ExtensionCase, FileInfo,
+    Fingerprint, ImportHandle, ImportHistory, ImportOptions, ImportQueue, LoadEvent, LocalTarget,
+    NameTemplate, Organize, PlannedFile, ProofLog, RemovalPlan, ReplicationEvent,
+    ReplicationReport, ReplicationTarget, SavedCopy, ScanOptions, Selection, SweepReport, Target,
+    TargetId, TargetKind, TriageState, UploadFile, VerifiedReplica, disk_space, execute_removal,
+    execute_sweep, leave_shared, plan_import, plan_removal, plan_sweep, planned_relative, preview,
+    read_proofs, read_sidecar, sidecar_path, upload_blocking, write_proofs,
 };
-use ingot_develop::{DevelopParams, DevelopedImage, PreviewBase, WhiteBalance};
+use ingot_develop::{DevelopParams, PreviewBase, WhiteBalance};
 
 use super::{
     AppPaths,
+    export::{ExportForm, ExportItem, ExportScope, SIZES, export_photo},
     images::{ImageCache, Tier, decode_jpeg},
     imports::{ImportEntry, ImportLog},
-    library::{Command, Filter, Library, Photo, command_for},
+    library::{Command, Filter, Known, Library, Photo, command_for},
+    settings::{Settings, typed_folder},
 };
 
 // Colors from docs/design/ingot_v2/styles.css.
@@ -62,6 +65,8 @@ const CLUSTER_COLORS: [Color32; 6] = [
 
 const PREVIEW_EDGE: usize = 1600;
 const DRIVE_TARGET_ID: u32 = 100;
+/// The destination, as opposed to a second copy or Google Drive.
+const PRIMARY: TargetId = TargetId(1);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View {
@@ -78,27 +83,30 @@ enum Msg {
         gdrive: bool,
     },
     /// The folder's names are known. No photo has been opened.
-    Listed {
-        engine: Arc<Engine>,
-        already_imported: HashSet<PathBuf>,
-        ignored: usize,
-        errors: usize,
-    },
+    Listed(Box<Listed>),
+    ListingFailed(ListingProblem),
     Load(LoadEvent),
     Hashed(AssetKey, Fingerprint, Vec<u32>, bool),
     Full(AssetKey, Result<egui::ColorImage, String>),
     Base(AssetKey, Result<Arc<PreviewBase>, String>),
-    Rendered(AssetKey, Result<DevelopedImage, String>),
+    Rendered(AssetKey, Result<Rendered, String>),
     Copy(ReplicationEvent),
     CopyDone(ReplicationReport),
-    Exported(Result<String, String>),
+    ExportProgress(usize),
+    ExportDone {
+        saved: Vec<PathBuf>,
+        problems: Vec<String>,
+    },
     SweepPlanned {
         paths: Vec<PathBuf>,
         left_in_cloud: usize,
     },
     SweepDone(Result<SweepReport, String>),
     Finalized(FinalizeResult),
+    /// Nothing was touched, and it can be tried again.
+    FinalizeFailed(String),
     Stopped(FinalizeResult),
+    Warning(String),
 }
 
 /// What a finalized import did, for the report at the end.
@@ -112,11 +120,250 @@ struct FinalizeResult {
     problems: Vec<String>,
 }
 
-/// Slider renders: only the newest request matters, so a fast drag never queues up.
-#[derive(Default)]
-struct RenderSlot {
-    job: Mutex<Option<(AssetKey, Arc<PreviewBase>, DevelopParams)>>,
+/// A folder's listing, ready to show.
+struct Listed {
+    engine: Arc<Engine>,
+    already_imported: HashSet<PathBuf>,
+    known: Known,
+    /// Every photo is a copy Ingot made, so sidecars may go beside them.
+    own_copies: bool,
+    /// Set for an import that still waits for Finalize, or why that can't be done now.
+    reopened: Option<Result<Reopened, String>>,
+    ignored: usize,
+    errors: usize,
+}
+
+/// Why a folder can't be opened.
+enum ListingProblem {
+    /// The copies won't fit. Only this can be overruled, because some may already be
+    /// there from an earlier try.
+    NoSpace {
+        why: String,
+        source: PathBuf,
+        destinations: Vec<PathBuf>,
+    },
+    Unusable(String),
+}
+
+/// What to list.
+enum Listing {
+    /// A card or folder to import from.
+    Import {
+        source: PathBuf,
+        destinations: Vec<PathBuf>,
+        check_space: bool,
+        only_new: bool,
+    },
+    /// A folder to look through, copying nothing.
+    Folder(PathBuf),
+    /// An earlier import: the copies in its log, or its whole folder if it has none.
+    Past { log: PathBuf, import: ImportEntry },
+}
+
+/// An earlier import that was closed before Finalize, open again with its saved proofs.
+/// The photos on screen are the copies here, not the files on the card.
+struct Reopened {
+    import: ImportEntry,
+    /// Every copy the import made.
+    copies: Vec<SavedCopy>,
+    /// The ones Finalize may take back: still there, and of a photo that is on screen.
+    removable: Vec<VerifiedReplica>,
+    /// What to know before Finalize.
+    notes: Vec<String>,
+    finalizing: bool,
+}
+
+impl Reopened {
+    /// Runs in the background, since it looks at every copy.
+    fn new(
+        import: ImportEntry,
+        log: &Path,
+        copies: Vec<SavedCopy>,
+        shown: &HashSet<PathBuf>,
+    ) -> Result<Self, String> {
+        let primaries = || {
+            copies
+                .iter()
+                .filter(|copy| copy.replica.target() == PRIMARY)
+        };
+        // Nothing goes that couldn't be seen and chosen first.
+        let on_screen: HashSet<&Path> = primaries()
+            .filter(|copy| copy.local_path().is_some_and(|path| shown.contains(path)))
+            .map(|copy| copy.replica.source())
+            .collect();
+        let mut removable: Vec<VerifiedReplica> = copies
+            .iter()
+            .filter(|copy| on_screen.contains(copy.replica.source()))
+            .filter(|copy| copy.local_path().is_some_and(Path::exists))
+            .map(|copy| copy.replica.clone())
+            .collect();
+        leave_shared(&mut removable, log).map_err(io_err)?;
+
+        let mut notes = vec![];
+        let photos: HashSet<(Option<&Path>, String)> = primaries()
+            .map(|copy| {
+                let source = copy.replica.source();
+                let stem = source.file_stem().unwrap_or_default();
+                (source.parent(), stem.to_string_lossy().to_lowercase())
+            })
+            .collect();
+        match import.photos.saturating_sub(photos.len()) {
+            0 => {}
+            1 => notes.push(
+                "1 photo on the card wasn't copied. If you want it, import the card again."
+                    .to_string(),
+            ),
+            many => notes.push(format!(
+                "{many} photos on the card weren't copied. If you want them, import the card again."
+            )),
+        }
+        if let Some(second) = &import.second_copy
+            && !second.is_dir()
+        {
+            notes.push(format!(
+                "The second copy at {} isn't connected, so everything there stays. To tidy it too, connect it and open this import again first.",
+                second.display()
+            ));
+        }
+        Ok(Reopened {
+            import,
+            copies,
+            removable,
+            notes,
+            finalizing: false,
+        })
+    }
+
+    /// The files on the card that these copies came from. That is what proofs go by, and
+    /// it covers the second copy too.
+    fn sources_of(&self, files: &HashSet<PathBuf>) -> HashSet<PathBuf> {
+        self.copies
+            .iter()
+            .filter(|copy| copy.replica.target() == PRIMARY)
+            .filter(|copy| copy.local_path().is_some_and(|path| files.contains(path)))
+            .map(|copy| copy.replica.source().to_path_buf())
+            .collect()
+    }
+}
+
+/// Everything the end of an import needs, whether it is still running or open again.
+struct FinalizeJob {
+    copies: Vec<SavedCopy>,
+    removable: Vec<VerifiedReplica>,
+    /// The files on the card whose copies stay.
+    keep: HashSet<PathBuf>,
+    kept_photos: usize,
+    destination: PathBuf,
+    local_targets: usize,
+    wants_drive: bool,
+    drive: Option<Arc<dyn ReplicationTarget>>,
+    log: PathBuf,
+    problems: Vec<String>,
+}
+
+/// Photos opened where they are, with nothing being copied.
+#[derive(Clone, Debug, PartialEq)]
+struct Browse {
+    title: String,
+    /// Set for an earlier import, whose files are Ingot's own copies.
+    import: Option<u64>,
+}
+
+/// Marks results that matter whichever folder is open.
+const ANY_FOLDER: u64 = 0;
+
+/// Sends results from background work to the window. Each carries the number of the
+/// folder that was open when the work began, and is dropped if another has opened
+/// since. Two cards reuse the same paths, so a late result can't be told apart by path.
+#[derive(Clone)]
+struct Outbox {
+    tx: mpsc::Sender<(u64, Msg)>,
+    ctx: egui::Context,
+    opened: u64,
+}
+
+impl Outbox {
+    /// False once the window has gone.
+    fn send(&self, message: Msg) -> bool {
+        let sent = self.tx.send((self.opened, message)).is_ok();
+        self.ctx.request_repaint();
+        sent
+    }
+}
+
+/// Holds one job at most, and a newer one replaces it. A fast slider drag or a held
+/// arrow key then never queues up work for photos nobody is looking at any more.
+struct Latest<T> {
+    job: Mutex<Option<T>>,
     wake: Condvar,
+}
+
+impl<T: Send + 'static> Latest<T> {
+    /// Starts a thread that runs `work` on the newest job, one at a time.
+    fn start(work: impl Fn(T) + Send + 'static) -> Arc<Self> {
+        let latest = Arc::new(Latest {
+            job: Mutex::new(None),
+            wake: Condvar::new(),
+        });
+        let jobs = Arc::clone(&latest);
+        std::thread::spawn(move || {
+            loop {
+                let next = {
+                    let mut job = jobs.job.lock().unwrap_or_else(PoisonError::into_inner);
+                    loop {
+                        if let Some(next) = job.take() {
+                            break next;
+                        }
+                        job = jobs.wake.wait(job).unwrap_or_else(PoisonError::into_inner);
+                    }
+                };
+                work(next);
+            }
+        });
+        latest
+    }
+
+    fn put(&self, job: T) {
+        *self.job.lock().unwrap_or_else(PoisonError::into_inner) = Some(job);
+        self.wake.notify_one();
+    }
+}
+
+/// A develop render, ready to show.
+struct Rendered {
+    image: egui::ColorImage,
+    histogram: Histogram,
+}
+
+/// Red, green and blue counts.
+type Histogram = [Vec<u32>; 3];
+
+struct RenderJob {
+    out: Outbox,
+    key: AssetKey,
+    base: Arc<PreviewBase>,
+    params: DevelopParams,
+}
+
+/// A photo to read in full: its RAW for develop, or its largest JPEG for 1:1.
+struct ReadJob {
+    out: Outbox,
+    engine: Arc<Engine>,
+    photo: Photo,
+}
+
+struct HashJob {
+    out: Outbox,
+    key: AssetKey,
+    bytes: Vec<u8>,
+    from_thumb: bool,
+}
+
+/// An export under way.
+struct ExportRun {
+    done: usize,
+    total: usize,
+    cancel: Arc<AtomicBool>,
 }
 
 struct ImportForm {
@@ -158,6 +405,21 @@ impl Default for ImportForm {
 }
 
 impl ImportForm {
+    fn from_settings(settings: &Settings) -> Self {
+        ImportForm {
+            destination: settings.destination.clone(),
+            second_copy: settings.second_copy.clone(),
+            organize: settings.organize,
+            date_format: settings.date_format.clone(),
+            rename: settings.rename,
+            template: settings.template.clone(),
+            extensions: settings.extensions.into(),
+            gdrive: settings.gdrive,
+            only_new: settings.only_new,
+            ..Default::default()
+        }
+    }
+
     fn options(&self) -> Result<ImportOptions, String> {
         let organize = match self.organize {
             0 => Organize::IntoOneFolder,
@@ -221,7 +483,6 @@ struct TargetInfo {
     id: TargetId,
     name: String,
     kind: TargetType,
-    slots: usize,
 }
 
 /// A running import. It starts the moment a source is chosen.
@@ -232,6 +493,8 @@ struct Session {
     options: ImportOptions,
     destination: PathBuf,
     next_number: u64,
+    /// Saved with each proof. Shared with the thread that writes them.
+    facts: Arc<Mutex<HashMap<PathBuf, CopyFacts>>>,
     /// Each file keeps the name and number it was first given, even if it leaves the
     /// queue and comes back.
     planned: HashMap<PathBuf, PlannedFile>,
@@ -267,13 +530,21 @@ struct SweepDialog {
 
 pub struct IngotApp {
     paths: AppPaths,
-    tx: mpsc::Sender<Msg>,
-    rx: mpsc::Receiver<Msg>,
+    settings: Settings,
+    tx: mpsc::Sender<(u64, Msg)>,
+    rx: mpsc::Receiver<(u64, Msg)>,
     ctx: egui::Context,
     images: ImageCache,
-    render: Arc<RenderSlot>,
+    render: Arc<Latest<RenderJob>>,
+    base_loader: Arc<Latest<ReadJob>>,
+    full_loader: Arc<Latest<ReadJob>>,
 
+    /// Counts the folders opened, to tell late results of an earlier one apart.
+    opened: u64,
     source: Option<PathBuf>,
+    /// Set when photos are open without an import running.
+    browse: Option<Browse>,
+    reopened: Option<Reopened>,
     engine: Option<Arc<Engine>>,
     library: Option<Library>,
     scanning: bool,
@@ -291,7 +562,9 @@ pub struct IngotApp {
     scroll_to_focus: bool,
     columns: usize,
     show_help: bool,
+    /// The photos being compared, and the current one, as indexes into the library.
     survey: Vec<usize>,
+    survey_focus: usize,
     toast: Option<(String, Instant)>,
     renaming: Option<(u64, String)>,
 
@@ -299,11 +572,15 @@ pub struct IngotApp {
     pan: Vec2,
     full: Option<(AssetKey, TextureHandle)>,
     full_loading: Option<AssetKey>,
+    full_error: Option<(AssetKey, String)>,
+    /// Where to center 1:1 once it has loaded, as a fraction of the image from its
+    /// middle.
+    zoom_at: Option<Vec2>,
 
     base: Option<(AssetKey, Arc<PreviewBase>)>,
     base_loading: Option<AssetKey>,
     develop_error: Option<(AssetKey, String)>,
-    rendered: Option<(AssetKey, TextureHandle)>,
+    rendered: Option<(AssetKey, TextureHandle, Histogram)>,
     params: DevelopParams,
     params_for: Option<AssetKey>,
     params_dirty: bool,
@@ -327,10 +604,23 @@ pub struct IngotApp {
     save_open: bool,
     remover: Remover,
     drive_override: Option<Arc<dyn ReplicationTarget>>,
-    hashes: mpsc::Sender<(AssetKey, Vec<u8>, bool)>,
+    hashes: mpsc::Sender<HashJob>,
     form: ImportForm,
     copy: CopyProgress,
     sweep: Option<SweepDialog>,
+    /// A source and destinations refused for lack of space. Choosing the same again goes
+    /// ahead.
+    space_warned: Option<(PathBuf, Vec<PathBuf>)>,
+
+    export_form: Option<ExportForm>,
+    export: Option<ExportRun>,
+    /// Where the last export went, for "Show in Finder".
+    exported_to: Option<PathBuf>,
+    quit_dialog: bool,
+    quit_confirmed: bool,
+    /// Frames left in which focus may still arrive from a press of Tab.
+    tab_frames: u8,
+    styled: bool,
 }
 
 fn io_err(err: impl std::fmt::Display) -> String {
@@ -341,19 +631,36 @@ impl IngotApp {
     pub fn new(ctx: &egui::Context, paths: AppPaths, folder: Option<PathBuf>) -> Self {
         apply_style(ctx);
         let (tx, rx) = mpsc::channel();
-        let render = Arc::new(RenderSlot::default());
-        spawn_render_thread(Arc::clone(&render), tx.clone(), ctx.clone());
-        spawn_environment_thread(paths.gdrive.clone(), tx.clone(), ctx.clone());
-        let hashes = spawn_hash_thread(tx.clone(), ctx.clone());
+        spawn_environment_thread(
+            paths.gdrive.clone(),
+            Outbox {
+                tx: tx.clone(),
+                ctx: ctx.clone(),
+                opened: ANY_FOLDER,
+            },
+        );
         let imports = ImportLog::open(paths.imports.clone());
+        let settings = Settings::load(&paths.settings);
         let mut app = IngotApp {
             paths,
             tx,
             rx,
             ctx: ctx.clone(),
             images: ImageCache::new(ctx),
-            render,
+            render: Latest::start(|job: RenderJob| {
+                let result = job.base.render(&job.params).map_err(io_err);
+                let result = result.map(|image| Rendered {
+                    histogram: rgb_histogram(&image.rgb),
+                    image: egui::ColorImage::from_rgb([image.width, image.height], &image.rgb),
+                });
+                job.out.send(Msg::Rendered(job.key, result));
+            }),
+            base_loader: Latest::start(load_base),
+            full_loader: Latest::start(load_full),
+            opened: ANY_FOLDER + 1,
             source: None,
+            browse: None,
+            reopened: None,
             engine: None,
             library: None,
             scanning: false,
@@ -366,17 +673,20 @@ impl IngotApp {
             status: None,
             view: View::Grid,
             show_panels: true,
-            cell: 190.0,
+            cell: settings.thumbnail_size,
             scroll_to_focus: false,
             columns: 1,
             show_help: false,
             survey: vec![],
+            survey_focus: 0,
             toast: None,
             renaming: None,
             zoomed: false,
             pan: Vec2::ZERO,
             full: None,
             full_loading: None,
+            full_error: None,
+            zoom_at: None,
             base: None,
             base_loading: None,
             develop_error: None,
@@ -402,10 +712,19 @@ impl IngotApp {
             save_open: false,
             remover: execute_removal,
             drive_override: None,
-            hashes,
-            form: ImportForm::default(),
+            hashes: spawn_hash_thread(),
+            form: ImportForm::from_settings(&settings),
             copy: CopyProgress::default(),
             sweep: None,
+            space_warned: None,
+            export_form: None,
+            export: None,
+            exported_to: None,
+            quit_dialog: false,
+            quit_confirmed: false,
+            tab_frames: 0,
+            styled: false,
+            settings,
         };
         // A folder from the command line is offered as a source. It can't start yet,
         // because the destination comes first.
@@ -413,77 +732,290 @@ impl IngotApp {
         app
     }
 
+    /// For background work on the photos that are open now.
+    fn outbox(&self) -> Outbox {
+        Outbox {
+            tx: self.tx.clone(),
+            ctx: self.ctx.clone(),
+            opened: self.opened,
+        }
+    }
+
+    fn say(&mut self, message: impl Into<String>) {
+        self.toast = Some((message.into(), Instant::now()));
+    }
+
+    /// Saves the choices worth keeping for next time.
+    fn remember(&mut self) {
+        let mut settings = self.settings.clone();
+        settings.destination = self.form.destination.clone();
+        settings.second_copy = self.form.second_copy.clone();
+        settings.organize = self.form.organize;
+        settings.date_format = self.form.date_format.clone();
+        settings.rename = self.form.rename;
+        settings.template = self.form.template.clone();
+        settings.extensions = self.form.extensions.into();
+        settings.gdrive = self.form.gdrive;
+        settings.only_new = self.form.only_new;
+        settings.thumbnail_size = self.cell;
+        if let Some(library) = &self.library {
+            settings.auto_advance = library.auto_advance;
+            settings.sensitivity = library.sensitivity;
+        }
+        if settings != self.settings {
+            if let Err(err) = settings.save(&self.paths.settings) {
+                self.status = Some(format!("Could not save your settings: {err}"));
+            }
+            self.settings = settings;
+        }
+    }
+
     /// The source was chosen, which is what starts the import. Needs a destination.
     fn choose_source(&mut self, folder: PathBuf) {
         self.form.error = None;
+        match self.check_import(&folder) {
+            Err(why) => self.form.error = Some(why),
+            Ok(destinations) => {
+                if !self.leave_session() {
+                    return;
+                }
+                let check_space = self
+                    .space_warned
+                    .as_ref()
+                    .is_none_or(|(source, to)| *source != folder || *to != destinations);
+                self.space_warned = None;
+                self.open(
+                    Listing::Import {
+                        source: folder,
+                        destinations,
+                        check_space,
+                        only_new: self.form.only_new,
+                    },
+                    None,
+                );
+            }
+        }
+    }
+
+    /// Everything that can be known to be wrong before the card is read. Returns the
+    /// local folders photos will go to.
+    fn check_import(&mut self, source: &Path) -> Result<Vec<PathBuf>, String> {
         if self.form.destination.trim().is_empty() {
-            self.form.error = Some("Choose a destination first.".to_string());
-            return;
+            return Err("Choose a destination first.".to_string());
         }
-        if let Err(err) = self.form.options() {
-            self.form.error = Some(err);
-            return;
+        let home = dirs::home_dir();
+        let destination = typed_folder(&self.form.destination, home.as_deref())?;
+        self.form.destination = destination.display().to_string();
+        let mut destinations = vec![destination];
+        if !self.form.second_copy.trim().is_empty() {
+            let second = typed_folder(&self.form.second_copy, home.as_deref())?;
+            self.form.second_copy = second.display().to_string();
+            if is_inside(&second, &destinations[0]) && is_inside(&destinations[0], &second) {
+                return Err(
+                    "The second copy goes to the same folder as the first. Choose another disk."
+                        .to_string(),
+                );
+            }
+            destinations.push(second);
         }
-        if self.form.gdrive
-            && self.drive_override.is_none()
-            && let Err(err) = DriveCredentials::load(&self.paths.gdrive)
-        {
-            self.form.error = Some(err.to_string());
-            return;
+        for folder in &destinations {
+            if on_source(folder, source) {
+                return Err(format!(
+                    "{} is on the card or folder you're importing from. Ingot never writes there, so choose somewhere else.",
+                    folder.display()
+                ));
+            }
         }
+        self.form.options()?;
+        if self.form.gdrive && self.drive_override.is_none() {
+            DriveCredentials::load(&self.paths.gdrive).map_err(|err| {
+                format!("Google Drive isn't ready: {err}. Untick it to import without it.")
+            })?;
+        }
+        Ok(destinations)
+    }
+
+    /// Opens a folder to look through. Copies nothing and writes nothing to it.
+    fn open_folder(&mut self, folder: PathBuf) {
+        self.form.error = None;
         if !self.leave_session() {
             return;
         }
-        self.open_folder(folder);
+        let title = folder.file_name().map_or_else(
+            || folder.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        self.open(
+            Listing::Folder(folder),
+            Some(Browse {
+                title,
+                import: None,
+            }),
+        );
     }
 
-    /// Lists a folder in the background. Once it is listed, the import starts.
-    fn open_folder(&mut self, folder: PathBuf) {
+    /// Opens the photos of an earlier import.
+    fn open_import(&mut self, id: u64) {
+        let is_open = self.session.as_ref().is_some_and(|s| s.id == id)
+            || self.browse.as_ref().is_some_and(|b| b.import == Some(id));
+        if is_open {
+            return;
+        }
+        let Some(entry) = self.imports.entries.iter().find(|entry| entry.id == id) else {
+            return;
+        };
+        let import = entry.clone();
+        self.form.error = None;
+        if !self.leave_session() {
+            return;
+        }
+        self.open_past(import);
+    }
+
+    fn open_past(&mut self, import: ImportEntry) {
+        let browse = Browse {
+            title: import.name.clone(),
+            import: Some(import.id),
+        };
+        let log = self.imports.proofs_path(import.id);
+        self.open(Listing::Past { log, import }, Some(browse));
+    }
+
+    /// Lists photos in the background, after letting go of everything about the ones
+    /// open before. Images and edits are found by path, and the next card may well have
+    /// different photos at the same paths.
+    fn open(&mut self, listing: Listing, browse: Option<Browse>) {
         self.flush_params();
-        self.source = Some(folder.clone());
-        self.engine = None;
+        self.remember();
+        if let Some(engine) = self.engine.take() {
+            engine.stop_loading();
+        }
+        self.opened += 1;
+        self.images.clear();
+        self.source = match &listing {
+            Listing::Import { source, .. } => Some(source.clone()),
+            Listing::Folder(folder) => Some(folder.clone()),
+            Listing::Past { .. } => None,
+        };
+        self.browse = browse;
+        self.reopened = None;
         self.library = None;
         self.scanning = true;
         self.previews_done = false;
         self.previews_ready = 0;
         self.headers_ready = 0;
         self.headers_done = false;
+        self.ignored = 0;
+        self.scan_errors = 0;
         self.view = View::Grid;
         self.status = None;
         self.survey.clear();
+        self.zoomed = false;
+        self.zoom_at = None;
+        self.full = None;
+        self.full_loading = None;
+        self.full_error = None;
+        self.base = None;
+        self.base_loading = None;
+        self.develop_error = None;
+        self.rendered = None;
+        self.params = DevelopParams::default();
+        self.params_for = None;
+        self.show_before = false;
+        self.finalize = None;
         self.finalize_result = None;
+        self.stop_dialog = None;
+        self.stop_result = None;
+        self.sweep = None;
+        self.save_open = false;
+        self.export_form = None;
         self.copy = CopyProgress::default();
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let out = self.outbox();
         let history_path = self.paths.history.clone();
         let config = self.engine_config.clone();
         std::thread::spawn(move || {
-            let mut engine = Engine::new(config);
-            engine.scan_names(&folder, &ScanOptions::default());
-            let (ignored, errors) = {
-                let scan = engine
-                    .scan_response
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner());
-                (scan.ignored.len(), scan.errors.len())
-            };
-            let already_imported = ImportHistory::open(history_path)
-                .ok()
-                .and_then(|history| {
-                    let options = ImportOptions {
-                        use_file_dates: true,
-                        ..Default::default()
-                    };
-                    plan_import(&engine.scan_response, &folder, &options, Some(&history)).ok()
-                })
-                .map(|plan| plan.skipped_duplicates.into_iter().collect())
-                .unwrap_or_default();
-            let _ = tx.send(Msg::Listed {
-                engine: Arc::new(engine),
-                already_imported,
-                ignored,
-                errors,
+            out.send(match list_photos(listing, config, history_path) {
+                Ok(listed) => Msg::Listed(Box::new(listed)),
+                Err(why) => Msg::ListingFailed(why),
             });
-            ctx.request_repaint();
+        });
+    }
+
+    /// Gives up on a folder and goes back to the first screen, saying why.
+    fn close_folder(&mut self, why: Option<String>) {
+        self.opened += 1;
+        self.scanning = false;
+        self.library = None;
+        self.browse = None;
+        self.reopened = None;
+        self.source = None;
+        if let Some(engine) = self.engine.take() {
+            engine.stop_loading();
+        }
+        self.form.error = why;
+    }
+
+    fn show_listed(&mut self, listed: Listed) {
+        self.scanning = false;
+        self.ignored = listed.ignored;
+        self.scan_errors = listed.errors;
+        let mut library = Library::with_known(
+            Arc::clone(&listed.engine.scan_response),
+            &self.paths.triage,
+            listed.known,
+        );
+        library.mark_already_imported(&listed.already_imported);
+        library.auto_advance = self.settings.auto_advance;
+        library.set_sensitivity(self.settings.sensitivity);
+        library.sidecars_in_place = listed.own_copies;
+        match listed.reopened {
+            Some(Ok(mut reopened)) => {
+                if reopened.import.gdrive
+                    && let Err(why) = self.drive_target()
+                {
+                    reopened.notes.push(format!(
+                        "Google Drive isn't ready, so nothing will be uploaded: {why}"
+                    ));
+                }
+                self.reopened = Some(reopened);
+            }
+            Some(Err(why)) => {
+                library.warn(format!("This import can't be finalized right now: {why}"));
+            }
+            None => {}
+        }
+        self.library = Some(library);
+        self.engine = Some(listed.engine);
+        if self.browse.is_none()
+            && let Err(why) = self.start_session()
+        {
+            self.close_folder(Some(why));
+            return;
+        }
+        self.import_open = false;
+        self.form.error = None;
+        self.start_loading();
+    }
+
+    /// Loads headers, then previews, in the grid's order, which is fixed from here on.
+    fn start_loading(&mut self) {
+        let (Some(engine), Some(library)) = (&self.engine, &self.library) else {
+            return;
+        };
+        let order: Vec<AssetKey> = library
+            .photos
+            .iter()
+            .map(|photo| photo.key.clone())
+            .collect();
+        self.load_focus = Arc::new(AtomicUsize::new(0));
+        let events = engine.start_loading(order, Arc::clone(&self.load_focus));
+        let out = self.outbox();
+        std::thread::spawn(move || {
+            for event in events.iter() {
+                if !out.send(Msg::Load(event)) {
+                    return;
+                }
+            }
         });
     }
 
@@ -507,9 +1039,11 @@ impl IngotApp {
             .session
             .as_ref()
             .is_some_and(|session| matches!(session.phase, Phase::Stopping { .. }));
+        let finalizing = finalizing || self.reopened.as_ref().is_some_and(|r| r.finalizing);
         if finalizing || stopping || (copying && pending > 0) {
-            self.status = Some("Finalize this import or wait for it to finish first.".into());
-            self.form.error = self.status.clone();
+            let why = "Finalize this import or wait for it to finish first.".to_string();
+            self.say(why.clone());
+            self.form.error = Some(why);
             return false;
         }
         if let Some(session) = self.session.take() {
@@ -522,6 +1056,16 @@ impl IngotApp {
         self.form.name = default_import_name();
         self.form.error = None;
         self.import_open = true;
+    }
+
+    fn drive_target(&self) -> Result<Arc<dyn ReplicationTarget>, String> {
+        if let Some(fake) = &self.drive_override {
+            return Ok(Arc::clone(fake));
+        }
+        let credentials = DriveCredentials::load(&self.paths.gdrive).map_err(io_err)?;
+        let id = TargetId(DRIVE_TARGET_ID);
+        let target = DriveTarget::new(id, DriveConfig::default(), credentials).map_err(io_err)?;
+        Ok(Arc::new(target))
     }
 
     /// Starts the import, the moment the folder is listed. The copy, the headers and
@@ -550,7 +1094,6 @@ impl IngotApp {
             id: TargetId(1),
             name: short_name(&destination),
             kind: TargetType::Local,
-            slots: 4,
         }];
         let mut secondaries = vec![];
         if !self.form.second_copy.trim().is_empty() {
@@ -559,31 +1102,19 @@ impl IngotApp {
                 id: TargetId(2),
                 name: short_name(&self.form.second_copy),
                 kind: TargetType::Local,
-                slots: 4,
             });
         }
         let local_targets = targets.len();
         let drive: Option<Arc<dyn ReplicationTarget>> = if !self.form.gdrive {
             None
-        } else if let Some(fake) = &self.drive_override {
-            Some(Arc::clone(fake))
         } else {
-            let credentials = DriveCredentials::load(&self.paths.gdrive).map_err(io_err)?;
-            Some(Arc::new(
-                DriveTarget::new(
-                    TargetId(DRIVE_TARGET_ID),
-                    DriveConfig::default(),
-                    credentials,
-                )
-                .map_err(io_err)?,
-            ))
+            Some(self.drive_target()?)
         };
         if let Some(drive) = &drive {
             targets.push(TargetInfo {
                 id: drive.id(),
                 name: "Google Drive".to_string(),
                 kind: TargetType::Cloud,
-                slots: drive.max_concurrent_writes(),
             });
         }
 
@@ -603,6 +1134,8 @@ impl IngotApp {
             destination: PathBuf::from(&destination),
             photos,
             finalized: false,
+            second_copy: (local_targets > 1).then(|| PathBuf::from(self.form.second_copy.trim())),
+            gdrive: drive.is_some(),
         }) {
             self.status = Some(format!("Could not save the import list: {err}"));
         }
@@ -613,6 +1146,7 @@ impl IngotApp {
             next_number: options.start_number,
             options,
             destination: PathBuf::from(destination),
+            facts: Arc::default(),
             planned: HashMap::new(),
             targets,
             local_targets,
@@ -643,37 +1177,56 @@ impl IngotApp {
 
         self.forward_progress(handle);
 
-        // The loader follows the grid's order, which is fixed from here on.
-        let order: Vec<AssetKey> = self.library.as_ref().map_or(vec![], |library| {
-            library
-                .photos
-                .iter()
-                .map(|photo| photo.key.clone())
-                .collect()
-        });
-        self.load_focus.store(0, Ordering::Relaxed);
-        let events = engine.start_loading(order, Arc::clone(&self.load_focus));
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            for event in events.iter() {
-                if tx.send(Msg::Load(event)).is_err() {
-                    return;
-                }
-                ctx.request_repaint();
-            }
-        });
         Ok(())
     }
 
+    /// Passes the copy's progress on, and saves each proof as its copy lands. With them an
+    /// import closed early, or cut short, can be opened again and finalized.
     fn forward_progress(&self, handle: ImportHandle) {
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let out = self.outbox();
+        let saving = self.session.as_ref().map(|session| {
+            (
+                self.imports.proofs_path(session.id),
+                Arc::clone(&session.facts),
+            )
+        });
         std::thread::spawn(move || {
+            let mut warned = false;
+            let mut warn = |err: String| {
+                if !std::mem::replace(&mut warned, true) {
+                    out.send(Msg::Warning(format!(
+                        "Finalize this import before closing Ingot. Its copies couldn't be noted for later: {err}"
+                    )));
+                }
+            };
+            let mut log = saving.and_then(|(path, facts)| match ProofLog::open(&path) {
+                Ok(log) => Some((log, facts)),
+                Err(err) => {
+                    warn(err.to_string());
+                    None
+                }
+            });
             for event in handle.progress.iter() {
-                let _ = tx.send(Msg::Copy(event));
-                ctx.request_repaint();
+                if let (Some((log, facts)), ReplicationEvent::Verified { replica, .. }) =
+                    (&mut log, &event)
+                {
+                    let facts = facts
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(replica.source())
+                        .cloned()
+                        .unwrap_or_default();
+                    let copy = SavedCopy {
+                        replica: replica.clone(),
+                        facts,
+                    };
+                    if let Err(err) = log.add(&copy) {
+                        warn(err.to_string());
+                    }
+                }
+                out.send(Msg::Copy(event));
             }
-            let _ = tx.send(Msg::CopyDone(handle.wait()));
-            ctx.request_repaint();
+            out.send(Msg::CopyDone(handle.wait()));
         });
     }
 
@@ -697,24 +1250,25 @@ impl IngotApp {
         let Some(library) = &self.library else {
             return;
         };
-        let replicas = library.replicas.clone();
+        let mut replicas = library.replicas.clone();
+        let log = self
+            .session
+            .as_ref()
+            .map(|session| self.imports.proofs_path(session.id));
         let remover = self.remover;
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let out = self.outbox();
         std::thread::spawn(move || {
             let _ = flushed.recv();
             let mut result = FinalizeResult::default();
-            if remove_copies {
-                let plan = plan_removal(&replicas, &HashSet::new());
-                result.already_there = plan.already_there.len();
-                let removal = remover(&plan);
-                result.sidecars_trashed = removal.sidecars_trashed.len();
-                for (path, why) in &removal.failures {
-                    result.problems.push(format!("{}: {why}", path.display()));
+            if remove_copies && let Some(log) = log {
+                match leave_shared(&mut replicas, &log) {
+                    Ok(()) => take_back(&replicas, &HashSet::new(), remover, &mut result),
+                    Err(err) => result
+                        .problems
+                        .push(format!("No copies were removed: {err}")),
                 }
-                result.trashed = removal.trashed;
             }
-            let _ = tx.send(Msg::Stopped(result));
-            ctx.request_repaint();
+            out.send(Msg::Stopped(result));
         });
     }
 
@@ -787,7 +1341,16 @@ impl IngotApp {
             match plan_import(&library.store, source, &options, None) {
                 Ok(plan) => {
                     session.next_number = plan.next_number;
+                    let mut facts = session.facts.lock().unwrap_or_else(PoisonError::into_inner);
                     for file in plan.files {
+                        facts.insert(
+                            file.source.clone(),
+                            CopyFacts {
+                                modified: file.modified,
+                                duplicate_key: Some(file.duplicate_key.clone()),
+                                decided_as: library.decided_as(&file.source).cloned(),
+                            },
+                        );
                         session.planned.insert(file.source.clone(), file);
                     }
                     for failure in plan.failures {
@@ -813,39 +1376,73 @@ impl IngotApp {
         }
     }
 
-    /// Flags the current photos and keeps the queue in step, as the design's "held": a
-    /// rejected photo not read yet waits, and comes back if the flag is cleared.
+    /// Flags the current photos and keeps the queue in step.
     fn apply_flag(&mut self, flag: TriageState, advance: bool) {
         let Some(library) = &mut self.library else {
             return;
         };
         let targets = library.action_targets();
         library.flag(flag, advance);
+        self.sync_queue(&targets);
+    }
+
+    /// Keeps the copy in step with the flags, as the design's "held": a rejected photo
+    /// not read yet waits, and comes back if the flag is cleared. Once Finalize is
+    /// confirmed the choice is made, and flags no longer change what is copied.
+    fn sync_queue(&mut self, changed: &[usize]) {
+        let (Some(library), Some(session)) = (&self.library, &self.session) else {
+            return;
+        };
+        if !matches!(session.phase, Phase::Copying | Phase::Stopped) {
+            return;
+        }
+        let copying = session.phase == Phase::Copying;
         let mut requeue = vec![];
-        for index in targets {
-            let photo = &library.photos[index];
+        for index in changed {
+            let photo = &library.photos[*index];
             if library.decisions(&photo.key).1 == TriageState::Rejected {
-                if let Some(session) = &self.session {
-                    for file in &photo.files {
-                        session.queue.remove(file);
-                    }
+                for file in &photo.files {
+                    session.queue.remove(file);
                 }
             } else if !library.already_imported.contains(&photo.key) {
-                requeue.push(index);
+                requeue.push(*index);
             }
         }
-        let copying = self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.phase == Phase::Copying);
         if copying {
             self.queue_photos(&requeue);
         }
     }
 
+    fn undo(&mut self, redo: bool) {
+        self.flush_params();
+        let Some(library) = &mut self.library else {
+            return;
+        };
+        let changed = if redo { library.redo() } else { library.undo() };
+        if changed.is_empty() {
+            self.say(if redo {
+                "Nothing to redo"
+            } else {
+                "Nothing to undo"
+            });
+            return;
+        }
+        let what = if redo { "Redone" } else { "Undone" };
+        self.say(match changed.len() {
+            1 => what.to_string(),
+            many => format!("{what} on {many} photos"),
+        });
+        self.sync_queue(&changed);
+        self.reload_params();
+    }
+
     /// The choice is confirmed. Stops queued copies of everything else and lets the
     /// copy finish. The rest happens when it reports in (`finish_finalize`).
     fn confirm_finalize(&mut self, keep_unflagged: bool) {
+        if self.reopened.is_some() {
+            self.finalize_reopened(keep_unflagged);
+            return;
+        }
         let stopped = self
             .session
             .as_ref()
@@ -881,134 +1478,111 @@ impl IngotApp {
         }
     }
 
-    /// The copy has stopped. In the background: takes back what wasn't chosen, sends
-    /// what was to Google Drive, and records the result.
+    /// Finalizes an import that was closed before. Nothing is left to copy, so this goes
+    /// straight to the end.
+    fn finalize_reopened(&mut self, keep_unflagged: bool) {
+        let (Some(library), Some(reopened)) = (&mut self.library, &mut self.reopened) else {
+            return;
+        };
+        if reopened.finalizing {
+            return;
+        }
+        reopened.finalizing = true;
+        let files = library.files_to_keep(keep_unflagged);
+        let import = &reopened.import;
+        let mut job = FinalizeJob {
+            copies: reopened.copies.clone(),
+            removable: reopened.removable.clone(),
+            keep: reopened.sources_of(&files),
+            kept_photos: library.photos_among(&files),
+            destination: import.destination.clone(),
+            local_targets: 1 + usize::from(import.second_copy.is_some()),
+            wants_drive: import.gdrive,
+            drive: None,
+            log: self.imports.proofs_path(import.id),
+            problems: vec![],
+        };
+        library.sidecar_keep = Some(files);
+        if job.wants_drive {
+            match self.drive_target() {
+                Ok(drive) => job.drive = Some(drive),
+                Err(why) => job.problems.push(format!("Nothing was uploaded: {why}")),
+            }
+        }
+        self.run_finalize(job);
+    }
+
+    /// The copy has stopped, so an import that is still running can end.
     fn finish_finalize(&mut self, report: ReplicationReport) {
         let (Some(session), Some(library)) = (&self.session, &self.library) else {
             return;
         };
-        let flushed = library.sidecars_flushed();
+        let keep = session.keep.clone();
+        let mut problems = vec![];
+        for failure in &report.failures {
+            let is_chosen = failure.source.as_ref().is_none_or(|s| keep.contains(s));
+            if is_chosen {
+                let name = failure
+                    .source
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                problems.push(format!("{name}: {}", failure.error));
+            }
+        }
         // From every run of this import, not just the last: it may have been resumed.
         let replicas = library.replicas.clone();
-        let keep = session.keep.clone();
-        let destination = session.destination.clone();
-        let planned = session.planned.clone();
-        let local_targets = session.local_targets;
-        let drive = session.drive.clone();
+        let copies = {
+            let facts = session.facts.lock().unwrap_or_else(PoisonError::into_inner);
+            replicas
+                .iter()
+                .map(|replica| SavedCopy {
+                    replica: replica.clone(),
+                    facts: facts.get(replica.source()).cloned().unwrap_or_default(),
+                })
+                .collect()
+        };
+        self.run_finalize(FinalizeJob {
+            copies,
+            removable: replicas,
+            kept_photos: library.photos_among(&keep),
+            keep,
+            destination: session.destination.clone(),
+            local_targets: session.local_targets,
+            wants_drive: session.drive.is_some(),
+            drive: session.drive.clone(),
+            log: self.imports.proofs_path(session.id),
+            problems,
+        });
+    }
+
+    /// In the background: takes back what wasn't chosen, sends what was to Google Drive,
+    /// and records the result.
+    fn run_finalize(&self, job: FinalizeJob) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        let flushed = library.sidecars_flushed();
         let history_path = self.paths.history.clone();
         let remover = self.remover;
-        let kept_photos = library
-            .photos
-            .iter()
-            .filter(|photo| photo.files.iter().any(|file| keep.contains(file)))
-            .count();
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let out = self.outbox();
         let (progress_tx, progress) = crossbeam_channel::unbounded();
         {
-            let (tx, ctx) = (tx.clone(), ctx.clone());
+            let out = out.clone();
             std::thread::spawn(move || {
                 for event in progress.iter() {
-                    let _ = tx.send(Msg::Copy(event));
-                    ctx.request_repaint();
+                    out.send(Msg::Copy(event));
                 }
             });
         }
         std::thread::spawn(move || {
             // A sidecar still being written can't reappear after its copy has gone.
             let _ = flushed.recv();
-            let mut result = FinalizeResult {
-                kept_photos,
-                ..Default::default()
-            };
-            for failure in &report.failures {
-                let is_chosen = failure.source.as_ref().is_none_or(|s| keep.contains(s));
-                if is_chosen {
-                    let name = failure
-                        .source
-                        .as_deref()
-                        .and_then(Path::file_name)
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    result.problems.push(format!("{name}: {}", failure.error));
-                }
-            }
-
-            let plan = plan_removal(&replicas, &keep);
-            result.already_there = plan.already_there.len();
-            let removal = remover(&plan);
-            result.sidecars_trashed = removal.sidecars_trashed.len();
-            for (path, why) in &removal.failures {
-                result.problems.push(format!("{}: {why}", path.display()));
-            }
-            result.trashed = removal.trashed;
-
-            let mut uploaded: HashSet<PathBuf> = HashSet::new();
-            let uses_drive = drive.is_some();
-            if let Some(drive) = drive {
-                let mut files = vec![];
-                for replica in &replicas {
-                    let ReplicaLocation::Local(local) = replica.location() else {
-                        continue;
-                    };
-                    if replica.target() != TargetId(1) || !keep.contains(replica.source()) {
-                        continue;
-                    }
-                    let Ok(relative) = local.strip_prefix(&destination) else {
-                        result.problems.push(format!(
-                            "{} is outside the destination, so it wasn't uploaded",
-                            local.display()
-                        ));
-                        continue;
-                    };
-                    files.push(UploadFile {
-                        info: FileInfo {
-                            source: replica.source().to_path_buf(),
-                            relative: relative.to_path_buf(),
-                            modified: planned.get(replica.source()).and_then(|f| f.modified),
-                            src_hash: replica.hash(),
-                        },
-                        local: local.clone(),
-                    });
-                }
-                let upload = upload_blocking(drive, files, Some(progress_tx));
-                for replica in &upload.verified {
-                    uploaded.insert(replica.source().to_path_buf());
-                }
-                result.uploaded = upload.verified.len();
-                for failure in &upload.failures {
-                    result.problems.push(failure.error.to_string());
-                }
-            } else {
-                drop(progress_tx);
-            }
-
-            // Only what was kept, and only once it is everywhere it should be.
-            let mut reached: HashMap<&Path, usize> = HashMap::new();
-            for replica in &replicas {
-                if matches!(replica.location(), ReplicaLocation::Local(_)) {
-                    *reached.entry(replica.source()).or_default() += 1;
-                }
-            }
-            let done: Vec<_> = reached
-                .iter()
-                .filter(|(source, count)| {
-                    **count >= local_targets
-                        && keep.contains(**source)
-                        && (!uses_drive || uploaded.contains(**source))
-                })
-                .filter_map(|(source, _)| planned.get(*source))
-                .map(|file| file.duplicate_key.clone())
-                .collect();
-            match ImportHistory::open(history_path) {
-                Ok(mut history) => {
-                    if let Err(err) = history.record(done) {
-                        result.problems.push(format!("Import history: {err}"));
-                    }
-                }
-                Err(err) => result.problems.push(format!("Import history: {err}")),
-            }
-            let _ = tx.send(Msg::Finalized(result));
-            ctx.request_repaint();
+            out.send(match finalize(job, history_path, remover, progress_tx) {
+                Ok(result) => Msg::Finalized(result),
+                Err(why) => Msg::FinalizeFailed(why),
+            });
         });
     }
 
@@ -1031,43 +1605,39 @@ impl IngotApp {
             })
         };
         if let Some(bytes) = bytes {
-            let _ = self.hashes.send((key.clone(), bytes, from_thumb));
+            let _ = self.hashes.send(HashJob {
+                out: self.outbox(),
+                key: key.clone(),
+                bytes,
+                from_thumb,
+            });
         }
     }
 
     fn drain_messages(&mut self) {
-        while let Ok(message) = self.rx.try_recv() {
+        while let Ok((opened, message)) = self.rx.try_recv() {
+            if opened != ANY_FOLDER && opened != self.opened {
+                continue;
+            }
             match message {
                 Msg::Environment { cards, gdrive } => {
                     self.cards = cards;
                     self.gdrive_available = gdrive;
                 }
-                Msg::Listed {
-                    engine,
-                    already_imported,
-                    ignored,
-                    errors,
-                } => {
-                    self.ignored = ignored;
-                    self.scan_errors = errors;
-                    let mut library =
-                        Library::new(Arc::clone(&engine.scan_response), &self.paths.triage);
-                    library.mark_already_imported(&already_imported);
-                    self.library = Some(library);
-                    self.engine = Some(engine);
-                    self.scanning = false;
-                    match self.start_session() {
-                        Ok(()) => {
-                            self.import_open = false;
-                            self.form.error = None;
+                Msg::Listed(listed) => self.show_listed(*listed),
+                Msg::ListingFailed(problem) => {
+                    let why = match problem {
+                        ListingProblem::Unusable(why) => why,
+                        ListingProblem::NoSpace {
+                            why,
+                            source,
+                            destinations,
+                        } => {
+                            self.space_warned = Some((source, destinations));
+                            format!("{why} Choose the source again to import anyway.")
                         }
-                        Err(err) => {
-                            self.library = None;
-                            self.engine = None;
-                            self.form.error = Some(err);
-                            self.import_open = true;
-                        }
-                    }
+                    };
+                    self.close_folder(Some(why));
                 }
                 Msg::Load(event) => match event {
                     LoadEvent::Header {
@@ -1095,7 +1665,9 @@ impl IngotApp {
                     }
                 }
                 Msg::Full(key, result) => {
-                    self.full_loading = None;
+                    if self.full_loading.as_ref() == Some(&key) {
+                        self.full_loading = None;
+                    }
                     match result {
                         Ok(image) => {
                             let max_side = self.ctx.input(|input| input.max_texture_side);
@@ -1104,11 +1676,13 @@ impl IngotApp {
                                 self.ctx.load_texture("full", image, TextureOptions::LINEAR);
                             self.full = Some((key, texture));
                         }
-                        Err(err) => self.status = Some(format!("Could not load 1:1: {err}")),
+                        Err(err) => self.full_error = Some((key, err)),
                     }
                 }
                 Msg::Base(key, result) => {
-                    self.base_loading = None;
+                    if self.base_loading.as_ref() == Some(&key) {
+                        self.base_loading = None;
+                    }
                     match result {
                         Ok(base) => {
                             self.base = Some((key, base));
@@ -1118,13 +1692,18 @@ impl IngotApp {
                     }
                 }
                 Msg::Rendered(key, result) => match result {
-                    Ok(image) => {
-                        let color =
-                            egui::ColorImage::from_rgb([image.width, image.height], &image.rgb);
+                    Ok(Rendered { image, histogram }) => {
                         let texture =
                             self.ctx
-                                .load_texture("develop", color, TextureOptions::LINEAR);
-                        self.rendered = Some((key, texture));
+                                .load_texture("develop", image, TextureOptions::LINEAR);
+                        if self
+                            .develop_error
+                            .as_ref()
+                            .is_some_and(|(at, _)| *at == key)
+                        {
+                            self.develop_error = None;
+                        }
+                        self.rendered = Some((key, texture, histogram));
                     }
                     Err(err) => self.develop_error = Some((key, err)),
                 },
@@ -1179,23 +1758,73 @@ impl IngotApp {
                     if let Some(library) = &mut self.library {
                         library.forget_trashed(&result.trashed);
                     }
-                    if let Some(session) = &mut self.session {
+                    let reopened = self.reopened.take().map(|reopened| reopened.import.id);
+                    let running = self.session.as_mut().map(|session| {
                         session.phase = Phase::Finalized;
-                        let (id, kept) = (session.id, result.kept_photos);
-                        if let Err(err) = self.imports.update(id, |entry| {
-                            entry.photos = kept;
+                        session.id
+                    });
+                    if let Some(id) = running.or(reopened)
+                        && let Err(err) = self.imports.update(id, |entry| {
+                            entry.photos = result.kept_photos;
                             entry.finalized = true;
-                        }) {
-                            self.status = Some(format!("Could not save the import list: {err}"));
+                        })
+                    {
+                        self.status = Some(format!("Could not save the import list: {err}"));
+                    }
+                    if let Some(id) = reopened {
+                        // What was on screen were the copies themselves, and some have gone.
+                        let import = self.imports.entries.iter().find(|entry| entry.id == id);
+                        match import.cloned() {
+                            Some(import) if result.kept_photos > 0 => self.open_past(import),
+                            _ => self.close_folder(None),
                         }
                     }
                     self.finalize_result = Some(result);
                 }
-                Msg::Exported(result) => {
-                    self.status = Some(match result {
-                        Ok(message) => message,
-                        Err(err) => format!("Export failed: {err}"),
+                Msg::FinalizeFailed(why) => {
+                    if let Some(library) = &mut self.library {
+                        library.sidecar_keep = None;
+                        library.warn(format!("Not finalized, and nothing was removed: {why}"));
+                    }
+                    if let Some(session) = &mut self.session {
+                        session.phase = Phase::Stopped;
+                    }
+                    if let Some(reopened) = &mut self.reopened {
+                        reopened.finalizing = false;
+                    }
+                    self.say("Not finalized. Nothing was removed.");
+                }
+                Msg::Warning(why) => {
+                    if let Some(library) = &self.library {
+                        library.warn(why);
+                    }
+                }
+                Msg::ExportProgress(done) => {
+                    if let Some(export) = &mut self.export {
+                        export.done = done;
+                    }
+                }
+                Msg::ExportDone { saved, problems } => {
+                    self.export = None;
+                    let photos = if saved.len() == 1 { "photo" } else { "photos" };
+                    self.say(if problems.is_empty() {
+                        format!("Exported {} {photos}", saved.len())
+                    } else {
+                        format!(
+                            "Exported {} {photos}, {} failed: {}",
+                            saved.len(),
+                            problems.len(),
+                            problems[0]
+                        )
                     });
+                    if let Some(library) = &self.library {
+                        for problem in problems {
+                            library.warn(format!("Export: {problem}"));
+                        }
+                    }
+                    if let Some(last) = saved.last() {
+                        self.exported_to = Some(last.clone());
+                    }
                 }
                 Msg::SweepPlanned {
                     paths,
@@ -1238,6 +1867,117 @@ impl IngotApp {
             || self.stop_dialog.is_some()
             || self.stop_result.is_some()
             || self.save_open
+            || self.export_form.is_some()
+            || self.quit_dialog
+    }
+
+    /// Whether closing now would cut something short.
+    fn is_busy(&self) -> bool {
+        let copying = self
+            .session
+            .as_ref()
+            .is_some_and(|session| match session.phase {
+                Phase::Finalizing | Phase::Stopping { .. } => true,
+                Phase::Copying => self
+                    .library
+                    .as_ref()
+                    .is_some_and(|library| library.import_counts().pending() > 0),
+                Phase::Finalized | Phase::Stopped => false,
+            });
+        let finalizing = self.reopened.as_ref().is_some_and(|r| r.finalizing);
+        copying || finalizing || self.export.is_some()
+    }
+
+    fn set_view(&mut self, view: View) {
+        if view == View::Survey {
+            let Some(library) = &self.library else {
+                return;
+            };
+            self.survey = library.photos_to_compare();
+            let focused = library.focused_index();
+            self.survey_focus = focused
+                .filter(|index| self.survey.contains(index))
+                .or_else(|| self.survey.first().copied())
+                .unwrap_or(0);
+            if library.selected.len() > self.survey.len() && self.survey.len() > 1 {
+                self.say(format!("Comparing the first {}", self.survey.len()));
+            }
+        } else if self.view == View::Survey
+            && let Some(library) = &mut self.library
+        {
+            library.comparing = None;
+            library.focus_photo(self.survey_focus);
+        }
+        if view != View::Loupe {
+            self.zoomed = false;
+        }
+        self.view = view;
+        self.scroll_to_focus = true;
+    }
+
+    /// In the compare view, keys and panels are about the photo in focus there.
+    fn sync_compare(&mut self) {
+        let comparing =
+            (self.view == View::Survey && !self.survey.is_empty()).then_some(self.survey_focus);
+        if let Some(library) = &mut self.library {
+            library.comparing = comparing;
+        }
+    }
+
+    /// Arrow keys: through the compared photos, or else through the grid.
+    fn step(&mut self, delta: isize, extend: bool) {
+        if self.view == View::Survey {
+            if let Some(at) = self.survey.iter().position(|i| *i == self.survey_focus) {
+                let last = self.survey.len() as isize - 1;
+                self.survey_focus = self.survey[(at as isize + delta).clamp(0, last) as usize];
+            }
+        } else if let Some(library) = &mut self.library {
+            library.step(delta, extend);
+        }
+    }
+
+    fn step_to_end(&mut self, last: bool) {
+        if self.view == View::Survey {
+            let at = if last {
+                self.survey.last()
+            } else {
+                self.survey.first()
+            };
+            self.survey_focus = at.copied().unwrap_or(self.survey_focus);
+        } else if let Some(library) = &mut self.library {
+            library.jump(if last { usize::MAX } else { 0 });
+        }
+    }
+
+    fn toggle_zoom(&mut self, at: Option<Vec2>) {
+        self.zoomed = !self.zoomed;
+        self.pan = Vec2::ZERO;
+        self.zoom_at = at;
+        // Another try, in case the card was out the last time.
+        self.full_error = None;
+    }
+
+    /// Reads the current photo's develop settings again after something else set them.
+    fn reload_params(&mut self) {
+        self.params_dirty = false;
+        self.params_for = None;
+    }
+
+    fn paste_settings(&mut self) {
+        let Some(pasted) = self.clipboard else {
+            self.say("Copy develop settings first, with Cmd+Shift+C");
+            return;
+        };
+        self.flush_params();
+        let Some(library) = &mut self.library else {
+            return;
+        };
+        let targets = library.action_targets();
+        library.develop_photos(&targets, &pasted);
+        self.reload_params();
+        if targets.len() > 1 {
+            self.say(format!("Settings pasted to {} photos", targets.len()));
+        }
     }
 
     fn is_grid_view(&self) -> bool {
@@ -1245,77 +1985,87 @@ impl IngotApp {
     }
 
     fn run_command(&mut self, command: Command, shift: bool) {
+        self.sync_compare();
         let grid = self.is_grid_view();
         let Some(library) = &mut self.library else {
-            if command == Command::Help {
-                self.show_help = !self.show_help;
-            }
             return;
         };
         let advance = shift || library.auto_advance;
-        let mut focus_moved = true;
+        let row = if grid { self.columns as isize } else { 1 };
         match command {
             Command::Rate(stars) => library.rate(stars, shift),
             Command::Pick => self.apply_flag(TriageState::Accepted, advance),
             Command::Reject => self.apply_flag(TriageState::Rejected, advance),
             Command::Unflag => self.apply_flag(TriageState::Pending, shift),
-            Command::Next => library.move_focus(1),
-            Command::Previous => library.move_focus(-1),
-            Command::RowDown => library.move_focus(if grid { self.columns as isize } else { 1 }),
-            Command::RowUp => library.move_focus(if grid { -(self.columns as isize) } else { -1 }),
-            Command::First => library.jump(0),
-            Command::Last => library.jump(usize::MAX),
-            Command::Grid => self.view = View::Grid,
-            Command::Loupe => self.view = View::Loupe,
-            Command::Develop => self.view = View::Develop,
-            Command::Clusters => self.view = View::Clusters,
-            Command::Survey => {
-                self.survey = library.survey_positions();
-                self.view = View::Survey;
+            Command::Next => self.step(1, shift),
+            Command::Previous => self.step(-1, shift),
+            Command::RowDown => self.step(row, shift),
+            Command::RowUp => self.step(-row, shift),
+            Command::First => self.step_to_end(false),
+            Command::Last => self.step_to_end(true),
+            Command::Grid => self.set_view(View::Grid),
+            Command::Loupe => self.set_view(View::Loupe),
+            Command::Develop => self.set_view(View::Develop),
+            Command::Clusters => self.set_view(View::Clusters),
+            Command::Survey => self.set_view(View::Survey),
+            Command::Zoom if self.view == View::Develop => {
+                self.say("1:1 isn't in Develop yet. Press E, then Z.");
             }
             Command::Zoom => {
-                if self.is_grid_view() {
-                    self.view = View::Loupe;
+                if self.view != View::Loupe {
+                    self.set_view(View::Loupe);
                 }
-                self.zoomed = !self.zoomed;
-                self.pan = Vec2::ZERO;
+                self.toggle_zoom(None);
             }
-            Command::BeforeAfter => self.show_before = !self.show_before,
-            Command::ToggleAutoAdvance => library.auto_advance = !library.auto_advance,
+            Command::BeforeAfter => {
+                self.show_before = !self.show_before;
+                self.render_requested = true;
+            }
+            Command::ToggleAutoAdvance => {
+                library.auto_advance = !library.auto_advance;
+                let on = library.auto_advance;
+                self.say(if on {
+                    "Moves on after a flag"
+                } else {
+                    "Stays on the photo after a flag"
+                });
+            }
             Command::TogglePanels => self.show_panels = !self.show_panels,
             Command::Import => self.open_launchpad(),
             Command::SelectAll => library.select_all(),
-            Command::CopySettings => self.clipboard = Some(self.params),
-            Command::PasteSettings => {
-                if let Some(pasted) = self.clipboard {
-                    self.params = pasted;
-                    self.commit_params();
-                }
+            Command::CopySettings => {
+                self.clipboard = Some(self.params);
+                self.say("Develop settings copied");
             }
+            Command::PasteSettings => self.paste_settings(),
+            Command::Undo => self.undo(false),
+            Command::Redo => self.undo(true),
+            Command::Export => self.open_export(),
             Command::Help => self.show_help = !self.show_help,
             Command::Back => {
-                if self.zoomed {
+                if self.show_help {
+                    self.show_help = false;
+                } else if self.zoomed {
                     self.zoomed = false;
                 } else if grid {
                     library.clear_selection();
                 } else {
-                    self.view = View::Grid;
+                    self.set_view(View::Grid);
                 }
-                focus_moved = false;
+                return;
             }
         }
-        if focus_moved {
-            self.scroll_to_focus = true;
-        }
+        self.scroll_to_focus = true;
+        self.sync_compare();
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        // Before an import starts there is nothing open to act on.
-        if ctx.egui_wants_keyboard_input()
-            || self.session.is_none()
-            || self.import_open
-            || self.modal_open()
-        {
+        // Before anything is open there is nothing to act on.
+        if self.library.is_none() || self.import_open || self.modal_open() {
+            return;
+        }
+        self.drop_tab_focus(ctx);
+        if ctx.egui_wants_keyboard_input() {
             return;
         }
         let pressed: Vec<(Key, egui::Modifiers)> = ctx.input(|input| {
@@ -1334,10 +2084,24 @@ impl IngotApp {
                 .collect()
         });
         for (key, modifiers) in pressed {
+            if key == Key::Tab {
+                self.tab_frames = 2;
+            }
             if let Some(command) = command_for(key, modifiers) {
                 self.run_command(command, modifiers.shift);
             }
         }
+    }
+
+    /// Tab hides the panels here, but egui also uses it to put a button in focus. From
+    /// then on egui claims the keyboard, and every culling key would stop working.
+    fn drop_tab_focus(&mut self, ctx: &egui::Context) {
+        if self.tab_frames > 0
+            && let Some(id) = ctx.memory(|memory| memory.focused())
+        {
+            ctx.memory_mut(|memory| memory.surrender_focus(id));
+        }
+        self.tab_frames = self.tab_frames.saturating_sub(1);
     }
 
     /// Loads the focused photo's develop state when focus changes.
@@ -1373,9 +2137,12 @@ impl IngotApp {
                 } else {
                     self.params
                 };
-                *self.render.job.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some((photo.key.clone(), Arc::clone(base), params));
-                self.render.wake.notify_one();
+                self.render.put(RenderJob {
+                    out: self.outbox(),
+                    key: photo.key.clone(),
+                    base: Arc::clone(base),
+                    params,
+                });
             }
         }
     }
@@ -1384,27 +2151,18 @@ impl IngotApp {
         let Some(engine) = self.engine.clone() else {
             return;
         };
-        let Some(raw) = photo.raw.clone() else {
+        if photo.raw.is_none() {
             self.develop_error = Some((
                 photo.key.clone(),
                 "Only RAW files can be developed. This photo is a JPEG.".to_string(),
             ));
             return;
-        };
+        }
         self.base_loading = Some(photo.key.clone());
-        let (key, tx, ctx) = (photo.key.clone(), self.tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            let result = (|| {
-                let sensor = {
-                    let _permit = engine.card_permit();
-                    ingot_develop::load_sensor(&raw).map_err(io_err)?
-                };
-                PreviewBase::new(&sensor, PREVIEW_EDGE)
-                    .map(Arc::new)
-                    .map_err(io_err)
-            })();
-            let _ = tx.send(Msg::Base(key, result));
-            ctx.request_repaint();
+        self.base_loader.put(ReadJob {
+            out: self.outbox(),
+            engine,
+            photo: photo.clone(),
         });
     }
 
@@ -1434,68 +2192,149 @@ impl IngotApp {
         let Some(photo) = self.library.as_ref().and_then(|l| l.focused().cloned()) else {
             return;
         };
-        let have = self.full.as_ref().is_some_and(|(key, _)| *key == photo.key);
-        if have || self.full_loading.as_ref() == Some(&photo.key) {
+        let is_this = |key: &AssetKey| *key == photo.key;
+        let have = self.full.as_ref().is_some_and(|(key, _)| is_this(key));
+        let failed = self
+            .full_error
+            .as_ref()
+            .is_some_and(|(key, _)| is_this(key));
+        if have || failed || self.full_loading.as_ref().is_some_and(is_this) {
             return;
         }
         let Some(engine) = self.engine.clone() else {
             return;
         };
         self.full_loading = Some(photo.key.clone());
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            let result = engine
-                .read_full_jpeg(&photo.key)
-                .map_err(io_err)
-                .and_then(|bytes| decode_jpeg(&bytes, photo.orientation));
-            let _ = tx.send(Msg::Full(photo.key, result));
-            ctx.request_repaint();
+        self.full_loader.put(ReadJob {
+            out: self.outbox(),
+            engine,
+            photo,
         });
     }
 
-    fn export(&mut self) {
-        let Some(photo) = self.library.as_ref().and_then(|l| l.focused().cloned()) else {
+    fn open_export(&mut self) {
+        let Some(library) = &self.library else {
             return;
         };
-        let Some(raw) = photo.raw.clone() else {
+        if self.export.is_some() {
+            self.say("An export is still running");
             return;
-        };
-        let stem = raw
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let Some(output) = rfd::FileDialog::new()
-            .set_file_name(format!("{stem}.jpg"))
-            .save_file()
-        else {
+        }
+        if library.photos.is_empty() {
             return;
+        }
+        let scope = if library.action_targets().len() > 1 {
+            ExportScope::Selected
+        } else {
+            ExportScope::Current
         };
-        let (params, tx, ctx) = (self.params, self.tx.clone(), self.ctx.clone());
-        let engine = self.engine.clone();
-        self.status = Some(format!("Exporting {stem}…"));
-        std::thread::spawn(move || {
-            let result = (|| -> Result<String, String> {
-                let sensor = {
-                    let _permit = engine.as_ref().map(|engine| engine.card_permit());
-                    ingot_develop::load_sensor(&raw).map_err(io_err)?
-                };
-                let image = ingot_develop::develop(sensor, &params).map_err(io_err)?;
-                let jpeg = ingot_core::preview::compress(turbojpeg::Image {
-                    pixels: image.rgb,
-                    width: image.width,
-                    pitch: image.width * 3,
-                    height: image.height,
-                    format: turbojpeg::PixelFormat::RGB,
+        self.export_form = Some(ExportForm::new(&self.settings, scope));
+    }
+
+    /// The photos an export would take, as indexes.
+    fn export_targets(&self, scope: ExportScope) -> Vec<usize> {
+        let Some(library) = &self.library else {
+            return vec![];
+        };
+        match scope {
+            ExportScope::Current => library.focused_index().into_iter().collect(),
+            ExportScope::Selected => library.action_targets(),
+            ExportScope::Shown => library.visible.clone(),
+            ExportScope::Picks => (0..library.photos.len())
+                .filter(|index| {
+                    library.decisions(&library.photos[*index].key).1 == TriageState::Accepted
                 })
-                .map_err(io_err)?;
-                // A new file only: an existing one stays as it is.
-                let mut file = std::fs::File::create_new(&output)
-                    .map_err(|err| format!("{}: {err}", output.display()))?;
-                std::io::Write::write_all(&mut file, &jpeg).map_err(io_err)?;
-                Ok(format!("Exported {}", output.display()))
-            })();
-            let _ = tx.send(Msg::Exported(result));
-            ctx.request_repaint();
+                .collect(),
+        }
+    }
+
+    /// Everything an export needs, so it can run on its own.
+    fn export_items(&self, scope: ExportScope) -> Vec<ExportItem> {
+        let Some(library) = &self.library else {
+            return vec![];
+        };
+        self.export_targets(scope)
+            .into_iter()
+            .map(|index| {
+                let photo = &library.photos[index];
+                ExportItem {
+                    name: photo.name.clone(),
+                    raw: photo.raw.clone(),
+                    jpeg: photo
+                        .files
+                        .iter()
+                        .find(|file| Some(*file) != photo.raw.as_ref())
+                        .cloned(),
+                    params: library.develop_params(photo),
+                }
+            })
+            .collect()
+    }
+
+    /// Exports one photo after another. A full develop already uses every core, and
+    /// needs over half a gigabyte.
+    fn start_export(&mut self) {
+        self.flush_params();
+        let (Some(form), Some(engine)) = (self.export_form.clone(), self.engine.clone()) else {
+            return;
+        };
+        let refuse = |app: &mut Self, why: String| {
+            if let Some(form) = &mut app.export_form {
+                form.error = Some(why);
+            }
+        };
+        let folder = match typed_folder(&form.folder, dirs::home_dir().as_deref()) {
+            Ok(folder) => folder,
+            Err(why) => return refuse(self, why),
+        };
+        if self.browse.is_none()
+            && let Some(source) = &self.source
+            && on_source(&folder, source)
+        {
+            return refuse(
+                self,
+                "That folder is on the card. Ingot never writes there, so choose another."
+                    .to_string(),
+            );
+        }
+        let items = self.export_items(form.scope);
+        if items.is_empty() {
+            return refuse(self, "There are no photos to export.".to_string());
+        }
+
+        self.settings.export_folder = folder.display().to_string();
+        self.settings.export_long_edge = form.long_edge;
+        self.settings.export_quality = form.quality;
+        if let Err(err) = self.settings.save(&self.paths.settings) {
+            self.status = Some(format!("Could not save your settings: {err}"));
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.export = Some(ExportRun {
+            done: 0,
+            total: items.len(),
+            cancel: Arc::clone(&cancel),
+        });
+        self.export_form = None;
+        // It has its own copies of everything, so opening another folder doesn't end it.
+        let out = Outbox {
+            opened: ANY_FOLDER,
+            ..self.outbox()
+        };
+        let options = form.options();
+        std::thread::spawn(move || {
+            let (mut saved, mut problems) = (vec![], vec![]);
+            for (index, item) in items.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                match export_photo(item, &folder, options, || engine.card_permit()) {
+                    Ok(path) => saved.push(path),
+                    Err(why) => problems.push(why),
+                }
+                out.send(Msg::ExportProgress(index + 1));
+            }
+            out.send(Msg::ExportDone { saved, problems });
         });
     }
 
@@ -1512,7 +2351,7 @@ impl IngotApp {
         });
         let (store, replicas): (_, Vec<VerifiedReplica>) =
             (Arc::clone(&library.store), library.replicas.clone());
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let out = self.outbox();
         std::thread::spawn(move || {
             let message = match plan_sweep(&store, &replicas) {
                 Ok(plan) => Msg::SweepPlanned {
@@ -1521,8 +2360,7 @@ impl IngotApp {
                 },
                 Err(err) => Msg::SweepDone(Err(err.to_string())),
             };
-            let _ = tx.send(message);
-            ctx.request_repaint();
+            out.send(message);
         });
     }
 
@@ -1536,31 +2374,60 @@ impl IngotApp {
         }
         let (store, replicas): (_, Vec<VerifiedReplica>) =
             (Arc::clone(&library.store), library.replicas.clone());
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let out = self.outbox();
         std::thread::spawn(move || {
             let result = plan_sweep(&store, &replicas)
                 .map(|plan| execute_sweep(&plan))
                 .map_err(io_err);
-            let _ = tx.send(Msg::SweepDone(result));
-            ctx.request_repaint();
+            out.send(Msg::SweepDone(result));
         });
+    }
+
+    /// Asks before closing in the middle of something. An import that only waits for
+    /// Finalize can be closed freely: it can be opened again and finalized then.
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|input| input.viewport().close_requested()) {
+            return;
+        }
+        if !self.quit_confirmed && self.is_busy() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.quit_dialog = true;
+        }
+    }
+
+    /// Saves what is still in memory. Waits a little for sidecars, since a slow disk may
+    /// still be writing them.
+    pub fn shut_down(&mut self) {
+        self.flush_params();
+        self.remember();
+        // Dropping the library finishes saving the ratings.
+        if let Some(library) = self.library.take() {
+            let _ = library
+                .sidecars_flushed()
+                .recv_timeout(Duration::from_secs(5));
+        }
     }
 
     /// Draws one frame. Separate from `eframe::App` so tests can run it headless.
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.ctx = ctx.clone();
+        if !self.styled {
+            // Here rather than at startup, so it reaches the context really in use.
+            apply_style(&ctx);
+            self.styled = true;
+        }
         self.drain_messages();
         self.images.collect(&ctx);
+        self.handle_close(&ctx);
+        self.sync_compare();
         self.handle_keys(&ctx);
         if let Some(library) = &self.library
-            && let Some(index) = library.visible.get(library.focus)
+            && let Some(index) = library.focused_index()
         {
-            self.load_focus.store(*index, Ordering::Relaxed);
+            self.load_focus.store(index, Ordering::Relaxed);
         }
-        if self.session.is_some() {
-            self.sync_develop();
-        }
+        self.sync_develop();
         if self.params_dirty && !ctx.input(|input| input.pointer.any_down()) {
             self.flush_params();
         }
@@ -1570,7 +2437,7 @@ impl IngotApp {
 
         self.top_bar(ui);
         self.ingest_bar(ui);
-        if self.session.is_none() {
+        if self.library.is_none() {
             self.launchpad_screen(ui);
         } else {
             if self.show_panels {
@@ -1580,7 +2447,7 @@ impl IngotApp {
             self.filmstrip(ui);
             self.stage(ui);
         }
-        if self.import_open && self.session.is_some() {
+        if self.import_open && self.library.is_some() {
             self.launchpad_overlay(&ctx);
         }
         self.finalize_window(&ctx);
@@ -1588,9 +2455,12 @@ impl IngotApp {
         self.stop_window(&ctx);
         self.stop_result_window(&ctx);
         self.save_window(&ctx);
+        self.export_window(&ctx);
         self.sweep_window(&ctx);
+        self.quit_window(&ctx);
         self.help_window(&ctx);
         self.draw_toast(&ctx);
+        self.drop_tab_focus(&ctx);
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -1627,7 +2497,7 @@ impl IngotApp {
                     {
                         self.open_launchpad();
                     }
-                    let open = self.session.is_some();
+                    let open = self.library.is_some();
                     ui.add_enabled_ui(open, |ui| {
                         egui::Frame::new()
                             .fill(PANEL_2)
@@ -1650,7 +2520,7 @@ impl IngotApp {
                                         .on_hover_text(key)
                                         .clicked()
                                     {
-                                        self.view = view;
+                                        self.set_view(view);
                                     }
                                 }
                             });
@@ -1661,15 +2531,23 @@ impl IngotApp {
                                 .color(ACCENT_2),
                         );
                         if ui.small_button("x").on_hover_text("Exit compare").clicked() {
-                            self.view = View::Grid;
+                            self.set_view(View::Grid);
                         }
                     }
-                    if let Some(session) = &self.session {
-                        ui.label(
-                            RichText::new(&session.name)
-                                .monospace()
-                                .size(11.5)
-                                .color(INK_2),
+                    let narrow = ui.ctx().content_rect().width() < 1180.0;
+                    let title = self
+                        .session
+                        .as_ref()
+                        .map(|session| session.name.clone())
+                        .or_else(|| self.browse.as_ref().map(|browse| browse.title.clone()));
+                    if let Some(title) = title
+                        && !narrow
+                    {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(title).monospace().size(11.5).color(INK_2),
+                            )
+                            .truncate(),
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1683,13 +2561,19 @@ impl IngotApp {
                         let Some(counts) = counts else {
                             return;
                         };
-                        let finalize = match phase {
-                            Some(Phase::Copying | Phase::Stopped) => Some("Finalize import"),
-                            Some(Phase::Finalizing) => Some("Finalizing…"),
+                        let finalizing = match (phase, &self.reopened) {
+                            (Some(Phase::Copying | Phase::Stopped), _) => Some(false),
+                            (Some(Phase::Finalizing), _) => Some(true),
+                            (None, Some(reopened)) => Some(reopened.finalizing),
                             _ => None,
                         };
-                        if let Some(label) = finalize {
-                            let enabled = matches!(phase, Some(Phase::Copying | Phase::Stopped));
+                        if let Some(finalizing) = finalizing {
+                            let enabled = !finalizing;
+                            let label = if finalizing {
+                                "Finalizing…"
+                            } else {
+                                "Finalize import"
+                            };
                             if ui
                                 .add_enabled_ui(enabled, |ui| {
                                     button(ui, label, ButtonKind::Primary)
@@ -1723,21 +2607,38 @@ impl IngotApp {
                             }
                             _ => {}
                         }
-                        if ui
-                            .add_enabled_ui(counts.rejects > 0, |ui| {
-                                button(
-                                    ui,
-                                    &format!("Delete rejected  {}", counts.rejects),
-                                    ButtonKind::Danger,
-                                )
-                            })
-                            .inner
-                            .clicked()
+                        // An import that was opened again has Finalize for this.
+                        if self.session.is_some()
+                            && ui
+                                .add_enabled_ui(counts.rejects > 0, |ui| {
+                                    button(
+                                        ui,
+                                        &format!("Delete rejected  {}", counts.rejects),
+                                        ButtonKind::Danger,
+                                    )
+                                })
+                                .inner
+                                .clicked()
                         {
                             self.open_sweep();
                         }
-                        if button(ui, "Save metadata", ButtonKind::Normal).clicked() {
+                        if button(ui, "Export", ButtonKind::Normal)
+                            .on_hover_text("Cmd+Shift+E")
+                            .clicked()
+                        {
+                            self.open_export();
+                        }
+                        let has_copies = self.session.is_some()
+                            || self.library.as_ref().is_some_and(|l| l.sidecars_in_place);
+                        if has_copies
+                            && !narrow
+                            && button(ui, "Save metadata", ButtonKind::Normal).clicked()
+                        {
                             self.save_open = true;
+                        }
+                        // The left panel has these too, and a small window needs the room.
+                        if narrow {
+                            return;
                         }
                         ui.label(
                             RichText::new(format!("{}", counts.rated))
@@ -1775,7 +2676,9 @@ impl IngotApp {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     let phase = self.session.as_ref().map(|session| session.phase);
-                    let running = matches!(phase, Some(Phase::Finalizing | Phase::Stopping { .. }))
+                    let reopened = self.reopened.as_ref().map(|r| r.finalizing);
+                    let running = reopened == Some(true)
+                        || matches!(phase, Some(Phase::Finalizing | Phase::Stopping { .. }))
                         || (phase == Some(Phase::Copying) && counts.pending() > 0);
                     let (dot, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
                     ui.painter().circle_filled(
@@ -1791,20 +2694,30 @@ impl IngotApp {
                         (_, Some(Phase::Stopped)) => "Stopped".to_string(),
                         (_, Some(Phase::Copying)) if running => "Ingesting".to_string(),
                         (_, Some(Phase::Copying)) => "Copied, choose and finalize".to_string(),
-                        _ => "Idle".to_string(),
+                        _ if reopened == Some(true) => "Finalizing".to_string(),
+                        _ if reopened == Some(false) => {
+                            "Not finalized yet, choose and finalize".to_string()
+                        }
+                        _ => match &self.browse {
+                            Some(Browse {
+                                import: Some(_), ..
+                            }) => "Earlier import".to_string(),
+                            Some(_) => "Folder, nothing is copied".to_string(),
+                            None => "Ready".to_string(),
+                        },
                     };
                     ui.label(RichText::new(title).color(INK).strong().size(12.0));
                     if self.session.is_some() {
-                        ui.label(
-                            RichText::new(format!("{}/{}", counts.copied, counts.files))
-                                .monospace()
-                                .size(11.0)
-                                .color(INK_3),
-                        );
+                        let copied = if phase == Some(Phase::Finalized) {
+                            format!("{} files kept", counts.copied)
+                        } else {
+                            format!("{}/{}", counts.copied, counts.files)
+                        };
+                        ui.label(RichText::new(copied).monospace().size(11.0).color(INK_3));
                         ui.separator();
                     }
                     self.target_tracks(ui, counts.files);
-                    if self.session.is_some() && !self.previews_done {
+                    if self.library.is_some() && !self.previews_done {
                         let loading = if self.headers_done {
                             format!("Previews {}/{}", self.previews_ready, counts.photos)
                         } else {
@@ -1818,6 +2731,29 @@ impl IngotApp {
                             RichText::new(format!("{} failed", self.copy.failed)).color(REJECT),
                         )
                         .on_hover_text(errors);
+                    }
+                    let mut cancel_export = false;
+                    if let Some(export) = &self.export {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(format!("Exporting {}/{}", export.done, export.total))
+                                .color(INK)
+                                .size(11.0),
+                        );
+                        cancel_export = ui.small_button("Cancel").clicked();
+                        if cancel_export {
+                            export.cancel.store(true, Ordering::Relaxed);
+                        }
+                    } else if let Some(exported) = &self.exported_to
+                        && ui
+                            .small_button("Show export in Finder")
+                            .on_hover_text(exported.display().to_string())
+                            .clicked()
+                    {
+                        show_in_finder(exported);
+                    }
+                    if cancel_export {
+                        self.say("Stopping after this photo");
                     }
                     if let Some(status) = &self.status {
                         ui.label(RichText::new(status).color(INK_2).size(11.0));
@@ -1852,7 +2788,7 @@ impl IngotApp {
                                     .color(REJECT),
                             );
                         }
-                        if self.session.is_some() && !self.previews_done {
+                        if self.library.is_some() && !self.previews_done {
                             ui.spinner();
                         }
                         if let Some(line) = self.destination_line(counts.files) {
@@ -1872,18 +2808,19 @@ impl IngotApp {
         };
         for target in &session.targets {
             let done = library.target_done(target.id);
+            // What wasn't kept was never meant to arrive.
+            let files = if session.phase == Phase::Finalized {
+                done
+            } else {
+                files
+            };
             let waiting = target.kind == TargetType::Cloud && session.phase == Phase::Copying;
             ui.label(RichText::new(&target.name).color(INK_2).size(11.0));
-            let active = if waiting || done >= files {
-                0
-            } else {
-                target.slots
-            };
             ui.label(
                 RichText::new(if waiting {
                     "after Finalize".to_string()
                 } else {
-                    format!("{active}/{}", target.slots)
+                    format!("{done}/{files}")
                 })
                 .monospace()
                 .size(10.5)
@@ -1946,8 +2883,15 @@ impl IngotApp {
             .frame(egui::Frame::new().fill(BG))
             .show(ui, |ui| {
                 if self.scanning {
-                    ui.centered_and_justified(|ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(ui.available_height() * 0.4);
                         ui.spinner();
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Listing photos…").color(INK_2));
+                        ui.add_space(8.0);
+                        if button(ui, "Cancel", ButtonKind::Normal).clicked() {
+                            self.close_folder(None);
+                        }
                     });
                     return;
                 }
@@ -1963,16 +2907,21 @@ impl IngotApp {
     }
 
     fn launchpad_overlay(&mut self, ctx: &egui::Context) {
-        egui::Modal::new(egui::Id::unique("launchpad")).show(ctx, |ui| {
+        let dialog = egui::Modal::new(egui::Id::unique("launchpad")).show(ctx, |ui| {
             ui.set_width(860.0_f32.min(ctx.content_rect().width() - 80.0));
             self.launchpad_card(ui, true);
         });
+        if dialog.should_close() {
+            self.import_open = false;
+        }
     }
 
     /// The design's launchpad, in the order the import really happens: name and
     /// destination first, and choosing the source is what starts it.
     fn launchpad_card(&mut self, ui: &mut egui::Ui, closable: bool) {
         let mut chosen = None;
+        let mut look_through = None;
+        let mut reopen = None;
         ui.vertical(|ui| {
             ui.label(RichText::new("New import").size(22.0).color(INK).strong());
             ui.label(
@@ -2021,6 +2970,37 @@ impl IngotApp {
                     source_ui.add_space(8.0);
                     source_ui.label(RichText::new(error).color(REJECT));
                 }
+
+                source_ui.add_space(18.0);
+                section(source_ui, "OR JUST LOOK");
+                source_ui.label(
+                    RichText::new("Rate, develop and export photos where they are. Nothing is copied.")
+                        .color(INK_3)
+                        .small(),
+                );
+                source_ui.add_space(4.0);
+                if button(source_ui, "Open a folder…", ButtonKind::Normal).clicked() {
+                    look_through = rfd::FileDialog::new().pick_folder();
+                }
+                if !self.imports.entries.is_empty() {
+                    source_ui.add_space(18.0);
+                    section(source_ui, "RECENT IMPORTS");
+                    for entry in self.imports.entries.iter().rev().take(5) {
+                        let row = panel_row(
+                            source_ui,
+                            false,
+                            &entry.name,
+                            None,
+                            entry.photos.to_string(),
+                        );
+                        if row
+                            .on_hover_text(entry.destination.display().to_string())
+                            .clicked()
+                        {
+                            reopen = Some(entry.id);
+                        }
+                    }
+                }
             });
             if closable {
                 ui.add_space(10.0);
@@ -2031,6 +3011,10 @@ impl IngotApp {
         });
         if let Some(source) = chosen {
             self.choose_source(source);
+        } else if let Some(folder) = look_through {
+            self.open_folder(folder);
+        } else if let Some(id) = reopen {
+            self.open_import(id);
         }
     }
 
@@ -2040,7 +3024,12 @@ impl IngotApp {
         let renaming = self.renaming.clone();
         let mut new_renaming = None;
         let mut rename_commit: Option<(u64, String)> = None;
-        let current = self.session.as_ref().map(|session| session.id);
+        let mut reopen = None;
+        let current = self
+            .session
+            .as_ref()
+            .map(|session| session.id)
+            .or_else(|| self.browse.as_ref().and_then(|browse| browse.import));
         let total = self.imports.total_photos();
         let entries = self.imports.entries.clone();
         let Some(library) = &mut self.library else {
@@ -2052,8 +3041,21 @@ impl IngotApp {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.add_space(8.0);
-                    psec_h(ui, "IMPORTS");
-                    panel_row(ui, false, "All Imports", None, total.to_string());
+                    ui.horizontal(|ui| {
+                        psec_h(ui, "IMPORTS");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(18.0);
+                            ui.label(
+                                RichText::new(match total {
+                                    1 => "1 photo".to_string(),
+                                    many => format!("{many} photos"),
+                                })
+                                .monospace()
+                                .size(11.0)
+                                .color(INK_3),
+                            );
+                        });
+                    });
                     ui.add_space(4.0);
                     for entry in entries.iter().rev() {
                         if let Some((id, draft)) = &renaming
@@ -2066,7 +3068,8 @@ impl IngotApp {
                                     .hint_text("Import name"),
                             );
                             response.request_focus();
-                            let done = ui.input(|i| i.key_pressed(Key::Enter));
+                            let done = ui.input(|i| i.key_pressed(Key::Enter))
+                                || response.clicked_elsewhere();
                             let cancelled = ui.input(|i| i.key_pressed(Key::Escape));
                             if done {
                                 rename_commit = Some((entry.id, draft));
@@ -2085,17 +3088,41 @@ impl IngotApp {
                             entry.photos.to_string(),
                         )
                         .on_hover_text(format!(
-                            "{}\nDouble-click to rename{}",
+                            "{}\n{}Right-click for more",
                             entry.destination.display(),
-                            if entry.finalized { "\nFinalized" } else { "" }
+                            if entry.finalized {
+                                "Finalized\n"
+                            } else {
+                                "Not finalized yet\n"
+                            }
                         ));
-                        if response.double_clicked() {
+                        let is_open = Some(entry.id) == current;
+                        if response.double_clicked() && is_open {
                             new_renaming = Some(Some((entry.id, entry.name.clone())));
+                        } else if response.clicked() && !is_open {
+                            reopen = Some(entry.id);
                         }
+                        response.context_menu(|ui| {
+                            if ui
+                                .add_enabled(!is_open, egui::Button::new("Open"))
+                                .clicked()
+                            {
+                                reopen = Some(entry.id);
+                                ui.close();
+                            }
+                            if ui.button("Rename").clicked() {
+                                new_renaming = Some(Some((entry.id, entry.name.clone())));
+                                ui.close();
+                            }
+                            if ui.button("Show in Finder").clicked() {
+                                show_in_finder(&entry.destination);
+                                ui.close();
+                            }
+                        });
                     }
                     ui.add_space(8.0);
 
-                    if library.selected.len() > 1 {
+                    if library.selected.len() > 1 && library.comparing.is_none() {
                         ui.horizontal(|ui| {
                             ui.add_space(9.0);
                             ui.label(
@@ -2198,18 +3225,19 @@ impl IngotApp {
             self.renaming = next;
         }
         if pick_all && let Some(library) = &mut self.library {
-            library.select_all();
-            let already = library.import_counts().picks == library.visible.len();
-            if !already {
-                self.apply_flag(TriageState::Accepted, false);
-            }
-            if let Some(library) = &mut self.library {
-                library.clear_selection();
-            }
+            let shown = library.visible.clone();
+            library.pick(&shown);
+            self.sync_queue(&shown);
+            self.say(format!(
+                "Picked {} photos. Cmd+Z takes it back.",
+                shown.len()
+            ));
         }
-        if survey && let Some(library) = &self.library {
-            self.survey = library.survey_positions();
-            self.view = View::Survey;
+        if survey {
+            self.set_view(View::Survey);
+        }
+        if let Some(id) = reopen {
+            self.open_import(id);
         }
     }
 
@@ -2219,17 +3247,36 @@ impl IngotApp {
         }
         let mut changed = false;
         let mut export = false;
+        let mut paste = false;
         egui::Panel::right("right")
             .exact_size(296.0)
             .frame(egui::Frame::new().fill(PANEL))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.photo_details(ui);
+                    // In Develop the sliders are what the panel is for, so they come
+                    // first and the shooting details go below them.
                     if self.view == View::Develop {
-                        ui.add_space(12.0);
+                        self.photo_title(ui);
+                        ui.separator();
+                        self.histogram(ui);
+                        ui.separator();
                         egui::Frame::new().inner_margin(13).show(ui, |ui| {
-                            changed = self.develop_controls(ui, &mut export);
+                            changed = self.develop_controls(ui, &mut export, &mut paste);
                         });
+                        ui.separator();
+                        self.capture_details(ui);
+                    } else {
+                        self.photo_title(ui);
+                        ui.separator();
+                        self.flag_and_rating(ui);
+                        ui.separator();
+                        self.histogram(ui);
+                        ui.separator();
+                        self.capture_details(ui);
+                        if self.session.is_some() {
+                            ui.separator();
+                            self.replication(ui);
+                        }
                     }
                 });
             });
@@ -2237,21 +3284,20 @@ impl IngotApp {
             self.commit_params();
         }
         if export {
-            self.export();
+            self.open_export();
+        }
+        if paste {
+            self.paste_settings();
         }
     }
 
-    fn photo_details(&mut self, ui: &mut egui::Ui) {
+    fn photo_title(&self, ui: &mut egui::Ui) {
         let Some(library) = &self.library else {
             return;
         };
-        let Some(photo) = library.focused().cloned() else {
+        let Some(photo) = library.focused() else {
             return;
         };
-        let (rating, state) = library.decisions(&photo.key);
-        let capture = library.capture(&photo.key);
-        let histogram = library.histogram(&photo.key).map(<[u32]>::to_vec);
-        let selected = library.selected.len();
         let sizes: Vec<(String, u64)> = {
             let scan = library.store.read().unwrap_or_else(|e| e.into_inner());
             photo
@@ -2267,39 +3313,6 @@ impl IngotApp {
                 })
                 .collect()
         };
-        let replication: Vec<(String, f32, String, bool)> =
-            self.session.as_ref().map_or(vec![], |session| {
-                session
-                    .targets
-                    .iter()
-                    .map(|target| {
-                        let done = photo
-                            .files
-                            .iter()
-                            .filter(|file| library.reached(file, target.id))
-                            .count();
-                        let total = photo.files.len().max(1);
-                        let finished = done >= total;
-                        let label = if finished {
-                            "done"
-                        } else if target.kind == TargetType::Cloud
-                            && session.phase == Phase::Copying
-                        {
-                            "after Finalize"
-                        } else if state == TriageState::Rejected {
-                            "held"
-                        } else {
-                            "queued"
-                        };
-                        (
-                            target.name.clone(),
-                            done as f32 / total as f32,
-                            label.to_string(),
-                            finished,
-                        )
-                    })
-                    .collect()
-            });
 
         egui::Frame::new().inner_margin(13).show(ui, |ui| {
             let path = Path::new(&photo.name);
@@ -2337,8 +3350,17 @@ impl IngotApp {
                 );
             }
         });
-        ui.separator();
+    }
 
+    fn flag_and_rating(&mut self, ui: &mut egui::Ui) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        let Some(photo) = library.focused() else {
+            return;
+        };
+        let (rating, state) = library.decisions(&photo.key);
+        let selected = library.action_targets().len();
         let mut flag = None;
         let mut rate = None;
         egui::Frame::new().inner_margin(13).show(ui, |ui| {
@@ -2388,16 +3410,57 @@ impl IngotApp {
                 });
             });
         });
-        ui.separator();
+        if let Some(flag) = flag {
+            self.apply_flag(flag, false);
+        }
+        if let (Some(stars), Some(library)) = (rate, &mut self.library) {
+            library.rate(if stars == rating { 0 } else { stars }, false);
+        }
+    }
 
+    /// The photo's own, or in Develop that of the edited picture.
+    fn histogram(&self, ui: &mut egui::Ui) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        let Some(photo) = library.focused() else {
+            return;
+        };
         psec_h(ui, "HISTOGRAM");
         let (rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), Sense::hover());
-        if let Some(histogram) = &histogram {
-            paint_histogram(ui.painter(), rect.shrink2(Vec2::new(13.0, 8.0)), histogram);
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 72.0), Sense::hover());
+        let rect = rect.shrink2(Vec2::new(13.0, 6.0));
+        let edited = self
+            .rendered
+            .as_ref()
+            .filter(|(key, ..)| self.view == View::Develop && *key == photo.key);
+        if let Some((_, _, channels)) = edited {
+            for (bins, color) in channels.iter().zip([
+                Color32::from_rgb(200, 40, 40),
+                Color32::from_rgb(40, 170, 60),
+                Color32::from_rgb(50, 90, 220),
+            ]) {
+                // Added together, so where all three overlap it turns grey.
+                paint_histogram(
+                    ui.painter(),
+                    rect,
+                    bins,
+                    color.additive().gamma_multiply(0.6),
+                );
+            }
+        } else if let Some(bins) = library.histogram(&photo.key) {
+            paint_histogram(ui.painter(), rect, bins, Color32::from_white_alpha(36));
         }
-        ui.separator();
+    }
 
+    fn capture_details(&self, ui: &mut egui::Ui) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        let Some(photo) = library.focused() else {
+            return;
+        };
+        let capture = library.capture(&photo.key);
         psec_h(ui, "CAPTURE");
         egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(13, 4))
@@ -2423,17 +3486,55 @@ impl IngotApp {
                     }
                 });
             });
-        ui.separator();
+    }
 
+    fn replication(&self, ui: &mut egui::Ui) {
+        let (Some(library), Some(session)) = (&self.library, &self.session) else {
+            return;
+        };
+        let Some(photo) = library.focused() else {
+            return;
+        };
+        let state = library.decisions(&photo.key).1;
+        let replication: Vec<(&str, f32, &str, bool)> = session
+            .targets
+            .iter()
+            .map(|target| {
+                let done = photo
+                    .files
+                    .iter()
+                    .filter(|file| library.reached(file, target.id))
+                    .count();
+                let total = photo.files.len().max(1);
+                let finished = done >= total;
+                let label = if finished {
+                    "done"
+                } else if session.phase == Phase::Finalized {
+                    "not kept"
+                } else if target.kind == TargetType::Cloud && session.phase == Phase::Copying {
+                    "after Finalize"
+                } else if state == TriageState::Rejected {
+                    "held"
+                } else {
+                    "queued"
+                };
+                (
+                    target.name.as_str(),
+                    done as f32 / total as f32,
+                    label,
+                    finished,
+                )
+            })
+            .collect();
         psec_h(ui, "REPLICATION");
         egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(13, 4))
             .show(ui, |ui| {
                 for (name, fraction, label, finished) in &replication {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(name).color(INK_2).size(11.0));
+                        ui.label(RichText::new(*name).color(INK_2).size(11.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(label).monospace().size(10.5).color(INK_2));
+                            ui.label(RichText::new(*label).monospace().size(10.5).color(INK_2));
                         });
                     });
                     let (track, _) = ui
@@ -2450,17 +3551,27 @@ impl IngotApp {
                     ui.add_space(6.0);
                 }
             });
-
-        if let Some(flag) = flag {
-            self.apply_flag(flag, false);
-        }
-        if let (Some(stars), Some(library)) = (rate, &mut self.library) {
-            library.rate(if stars == rating { 0 } else { stars }, false);
-        }
     }
 
-    fn develop_controls(&mut self, ui: &mut egui::Ui, export: &mut bool) -> bool {
+    fn develop_controls(&mut self, ui: &mut egui::Ui, export: &mut bool, paste: &mut bool) -> bool {
+        let targets = self
+            .library
+            .as_ref()
+            .map_or(0, |library| library.action_targets().len());
+        let raw = self
+            .library
+            .as_ref()
+            .and_then(Library::focused)
+            .is_some_and(|photo| photo.raw.is_some());
+        let can_paste = self.clipboard.is_some();
+        let mut copy = false;
         let mut changed = false;
+        if !raw {
+            ui.label(RichText::new("Only RAW files can be developed.").color(INK_2));
+            ui.add_space(6.0);
+            *export = button(ui, "Export…", ButtonKind::Normal).clicked();
+            return false;
+        }
         let params = &mut self.params;
         section(ui, "WHITE BALANCE");
         ui.horizontal(|ui| {
@@ -2510,19 +3621,34 @@ impl IngotApp {
         changed |= slider(ui, "Sharpening", &mut params.sharpen, 0.0..=2.0, 0.5);
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if ui.button("Reset").clicked() {
+            if button(ui, "Reset", ButtonKind::Normal).clicked() {
                 *params = DevelopParams::default();
                 changed = true;
             }
-            if ui.button("Export JPEG…").clicked() {
-                *export = true;
-            }
+            copy = button(ui, "Copy", ButtonKind::Normal)
+                .on_hover_text("Copy these settings. Cmd+Shift+C")
+                .clicked();
+            let label = if targets > 1 {
+                format!("Paste to {targets}")
+            } else {
+                "Paste".to_string()
+            };
+            *paste = ui
+                .add_enabled_ui(can_paste, |ui| button(ui, &label, ButtonKind::Normal))
+                .inner
+                .on_hover_text("Paste to every selected photo. Cmd+Shift+V")
+                .clicked();
+            *export = button(ui, "Export…", ButtonKind::Primary).clicked();
         });
         ui.label(
-            RichText::new("Double-click a slider to reset it.")
+            RichText::new("Double-click a slider to reset it. \\ shows the photo before.")
                 .color(INK_3)
                 .small(),
         );
+        if copy {
+            self.clipboard = Some(self.params);
+            self.say("Develop settings copied");
+        }
         changed
     }
 
@@ -2542,12 +3668,16 @@ impl IngotApp {
     fn texture_for(&mut self, photo: &Photo, want_preview: bool) -> Option<TextureHandle> {
         let library = self.library.as_ref()?;
         let store = Arc::clone(&library.store);
-        let bytes = |pick: fn(&ingot_core::PhotoAsset) -> Option<Vec<u8>>| {
+        let source = |pick: fn(&ingot_core::PhotoAsset) -> Option<&Vec<u8>>| {
             let store = Arc::clone(&store);
             let key = photo.key.clone();
             move || {
                 let scan = store.read().unwrap_or_else(|e| e.into_inner());
-                scan.assets.get(&key).and_then(pick)
+                let asset = scan.assets.get(&key)?;
+                // Read together with the image, or a photo drawn just as its header
+                // arrives would stay sideways.
+                let orientation = asset.exif_data.orientation.unwrap_or(1);
+                Some((pick(asset)?.clone(), orientation))
             }
         };
         let preview = want_preview
@@ -2555,8 +3685,7 @@ impl IngotApp {
                 self.images.get(
                     &photo.key,
                     Tier::Preview,
-                    photo.orientation,
-                    bytes(|asset| asset.image_data.preview.clone()),
+                    source(|asset| asset.image_data.preview.as_ref()),
                 )
             })
             .flatten();
@@ -2566,8 +3695,7 @@ impl IngotApp {
         let grid = self.images.get(
             &photo.key,
             Tier::Grid,
-            photo.orientation,
-            bytes(|asset| asset.image_data.thumb.clone()),
+            source(|asset| asset.image_data.thumb.as_ref()),
         );
         if grid.is_some() {
             return grid;
@@ -2575,9 +3703,32 @@ impl IngotApp {
         self.images.get(
             &photo.key,
             Tier::Header,
-            photo.orientation,
-            bytes(|asset| asset.exif_data.thumbnail.clone()),
+            source(|asset| asset.exif_data.thumbnail.as_ref()),
         )
+    }
+
+    /// Decodes the photos on either side of the one on screen, so the next arrow key
+    /// shows a sharp picture at once.
+    fn prepare_neighbors(&mut self) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        let (focus, store) = (library.focus, Arc::clone(&library.store));
+        // Asked for in reverse, because the newest request is decoded first.
+        let keys: Vec<AssetKey> = [focus.checked_sub(1), Some(focus + 2), Some(focus + 1)]
+            .into_iter()
+            .flatten()
+            .filter_map(|position| library.visible.get(position))
+            .map(|index| library.photos[*index].key.clone())
+            .collect();
+        for key in keys {
+            let _ = self.images.get(&key, Tier::Preview, || {
+                let scan = store.read().unwrap_or_else(|e| e.into_inner());
+                let asset = scan.assets.get(&key)?;
+                let orientation = asset.exif_data.orientation.unwrap_or(1);
+                Some((asset.image_data.preview.clone()?, orientation))
+            });
+        }
     }
 
     fn grid(&mut self, ui: &mut egui::Ui) {
@@ -2625,8 +3776,7 @@ impl IngotApp {
                         else {
                             break;
                         };
-                        let response =
-                            self.grid_cell(ui, index, position, cell, row_height - spacing);
+                        let response = self.grid_cell(ui, index, cell, row_height - spacing);
                         if response.double_clicked() {
                             opened = Some(position);
                         } else if response.clicked() {
@@ -2643,7 +3793,7 @@ impl IngotApp {
             }
             if let Some(position) = opened {
                 library.jump(position);
-                self.view = View::Loupe;
+                self.set_view(View::Loupe);
             }
         }
     }
@@ -2655,7 +3805,6 @@ impl IngotApp {
         &mut self,
         ui: &mut egui::Ui,
         index: usize,
-        position: usize,
         width: f32,
         height: f32,
     ) -> egui::Response {
@@ -2667,7 +3816,7 @@ impl IngotApp {
             return response;
         };
         let photo = library.photos[index].clone();
-        let focused = library.focus == position;
+        let focused = library.focused_index() == Some(index);
         let selected = library.selected.contains(&index) && library.selected.len() > 1;
         let imported = library.already_imported.contains(&photo.key);
         let (rating, state) = library.decisions(&photo.key);
@@ -2686,6 +3835,14 @@ impl IngotApp {
                 Color32::WHITE
             };
             draw_fit(&painter, &texture, rect.shrink(2.0), tint);
+        } else if library_error(self.library.as_ref(), &photo.key) {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "Can't show this file",
+                FontId::proportional(11.0),
+                INK_3,
+            );
         }
         if width >= 90.0 && photo.raw.is_some() {
             let label = if photo.has_jpeg { "RAW+JPG" } else { "RAW" };
@@ -2727,6 +3884,18 @@ impl IngotApp {
             FontId::monospace(10.0),
             Color32::from_rgb(0xe7, 0xe7, 0xea),
         );
+        if self
+            .library
+            .as_ref()
+            .is_some_and(|library| library.is_developed(index))
+        {
+            // Three little sliders: this photo has develop settings.
+            for (line, knob) in [(0.0, 0.7), (1.0, 0.3), (2.0, 0.55)] {
+                let left = Pos2::new(rect.max.x - 20.0, rect.max.y - 34.0 + line * 4.0);
+                painter.line_segment([left, left + Vec2::new(11.0, 0.0)], Stroke::new(1.0, INK));
+                painter.circle_filled(left + Vec2::new(11.0 * knob, 0.0), 1.6, ACCENT_2);
+            }
+        }
         for star in 0..rating {
             let center = Pos2::new(rect.max.x - 11.0 - star as f32 * 12.0, rect.max.y - 11.0);
             paint_star(&painter, center, 5.5, STAR);
@@ -2753,8 +3922,8 @@ impl IngotApp {
 
     /// Compare: the chosen photos side by side, each with its own flag and rating.
     fn survey_view(&mut self, ui: &mut egui::Ui) {
-        let positions = self.survey.clone();
-        if positions.is_empty() {
+        let compared = self.survey.clone();
+        if compared.is_empty() {
             ui.centered_and_justified(|ui| {
                 ui.label(
                     RichText::new(
@@ -2765,19 +3934,18 @@ impl IngotApp {
             });
             return;
         }
-        let columns = (positions.len() as f32).sqrt().ceil() as usize;
-        let rows = positions.len().div_ceil(columns);
+        let columns = (compared.len() as f32).sqrt().ceil() as usize;
+        let rows = compared.len().div_ceil(columns);
         let area = ui.available_rect_before_wrap().shrink(6.0);
         let cell = Vec2::new(area.width() / columns as f32, area.height() / rows as f32);
         let mut focus_on = None;
         let mut flag = None;
         let mut rate = None;
-        for (slot, position) in positions.iter().enumerate() {
+        for (slot, index) in compared.iter().enumerate() {
             let Some(photo) = self
                 .library
                 .as_ref()
-                .and_then(|library| library.visible.get(*position))
-                .and_then(|index| self.library.as_ref().map(|l| l.photos[*index].clone()))
+                .and_then(|library| library.photos.get(*index).cloned())
             else {
                 continue;
             };
@@ -2787,16 +3955,15 @@ impl IngotApp {
                     (slot / columns) as f32 * cell.y,
                 );
             let rect = Rect::from_min_size(at, cell).shrink(4.0);
-            let (rating, state, focused) = {
-                let library = self.library.as_ref();
-                let (rating, state) =
-                    library.map_or((0, TriageState::Pending), |l| l.decisions(&photo.key));
-                (rating, state, library.is_some_and(|l| l.focus == *position))
-            };
+            let focused = self.survey_focus == *index;
+            let (rating, state) = self
+                .library
+                .as_ref()
+                .map_or((0, TriageState::Pending), |l| l.decisions(&photo.key));
             let texture = self.texture_for(&photo, true);
             let response = ui.interact(rect, ui.scope_id().with(("survey", slot)), Sense::click());
             if response.clicked() {
-                focus_on = Some(*position);
+                focus_on = Some(*index);
             }
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, CornerRadius::same(5), PANEL_2);
@@ -2835,38 +4002,38 @@ impl IngotApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(6.0);
-                        let row =
-                            ui.allocate_ui(Vec2::new(90.0, 22.0), |ui| star_row(ui, rating, 15.0));
+                        let row = ui.allocate_ui_with_layout(
+                            Vec2::new(86.0, 22.0),
+                            // The bar fills from the right, which would mirror the stars.
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| star_row(ui, rating, 15.0),
+                        );
                         if let Some(stars) = row.inner {
-                            rate = Some((*position, if stars == rating { 0 } else { stars }));
+                            rate = Some((*index, if stars == rating { 0 } else { stars }));
                         }
                         if ui.small_button(RichText::new("P").color(ACCEPT)).clicked() {
-                            flag = Some((*position, TriageState::Accepted));
+                            flag = Some((*index, TriageState::Accepted));
                         }
                         if ui.small_button(RichText::new("X").color(REJECT)).clicked() {
-                            flag = Some((*position, TriageState::Rejected));
+                            flag = Some((*index, TriageState::Rejected));
                         }
                     });
                 });
             });
         }
-        if let Some(position) = focus_on
-            && let Some(library) = &mut self.library
+        if let Some(index) = focus_on
+            .or(flag.map(|(index, _)| index))
+            .or(rate.map(|(index, _)| index))
         {
-            library.jump(position);
+            self.survey_focus = index;
+            self.sync_compare();
         }
-        if let Some((position, flag)) = flag {
-            if let Some(library) = &mut self.library {
-                library.jump(position);
-                library.selected.clear();
-            }
+        if let Some((_, flag)) = flag {
             self.apply_flag(flag, false);
         }
-        if let Some((position, stars)) = rate
+        if let Some((_, stars)) = rate
             && let Some(library) = &mut self.library
         {
-            library.jump(position);
-            library.selected.clear();
             library.rate(stars, false);
         }
     }
@@ -3008,7 +4175,7 @@ impl IngotApp {
                                     break;
                                 };
                                 let response =
-                                    self.grid_cell(ui, index, position, cell, row_height - spacing);
+                                    self.grid_cell(ui, index, cell, row_height - spacing);
                                 if response.double_clicked() {
                                     opened = Some(position);
                                 } else if response.clicked() {
@@ -3027,7 +4194,7 @@ impl IngotApp {
             }
             if let Some(position) = opened {
                 library.jump(position);
-                self.view = View::Loupe;
+                self.set_view(View::Loupe);
             }
         }
     }
@@ -3090,6 +4257,7 @@ impl IngotApp {
         };
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
+        let mut double_clicked_at = None;
 
         let full = self
             .full
@@ -3101,6 +4269,9 @@ impl IngotApp {
                 self.pan += response.drag_delta();
             }
             let size = texture.size_vec2() / ui.ctx().pixels_per_point();
+            if let Some(at) = self.zoom_at.take() {
+                self.pan = -at * size;
+            }
             let max_pan = ((size - rect.size()) / 2.0).max(Vec2::ZERO);
             self.pan = self.pan.clamp(-max_pan, max_pan);
             let image = Rect::from_center_size(rect.center() + self.pan, size);
@@ -3111,22 +4282,46 @@ impl IngotApp {
                 Color32::WHITE,
             );
         } else {
-            if let Some(texture) = self.texture_for(&photo, true) {
-                draw_fit(&painter, &texture, rect.shrink(8.0), Color32::WHITE);
+            self.prepare_neighbors();
+            let area = rect.shrink(8.0);
+            let texture = self.texture_for(&photo, true);
+            if let Some(texture) = &texture {
+                draw_fit(&painter, texture, area, Color32::WHITE);
             }
-            if self.zoomed {
+            if response.double_clicked()
+                && let Some(at) = response.interact_pointer_pos()
+                && let Some(texture) = &texture
+            {
+                // What was clicked ends up in the middle, as far as the edges allow.
+                let shown = fitted(texture, area).size();
+                let limit = Vec2::splat(0.5);
+                double_clicked_at = Some(((at - area.center()) / shown).clamp(-limit, limit));
+            }
+            let error = self
+                .full_error
+                .as_ref()
+                .filter(|(key, _)| self.zoomed && *key == photo.key)
+                .map(|(_, error)| format!("Could not load 1:1: {error}"));
+            let note = match error {
+                Some(error) => Some((error, REJECT)),
+                None if self.zoomed => Some(("Loading 1:1…".to_string(), INK_2)),
+                None if texture.is_none() && library_error(self.library.as_ref(), &photo.key) => {
+                    Some(("Can't show this file".to_string(), REJECT))
+                }
+                None => None,
+            };
+            if let Some((text, color)) = note {
                 painter.text(
                     rect.center_top() + Vec2::new(0.0, 12.0),
                     Align2::CENTER_TOP,
-                    "Loading 1:1…",
+                    text,
                     FontId::proportional(12.0),
-                    INK_2,
+                    color,
                 );
             }
         }
         if response.double_clicked() {
-            self.zoomed = !self.zoomed;
-            self.pan = Vec2::ZERO;
+            self.toggle_zoom(double_clicked_at);
         }
         self.hud(&painter, rect, &photo);
         self.loupe_controls(ui, rect, &photo);
@@ -3202,7 +4397,9 @@ impl IngotApp {
                 rate = star_row(ui, rating, 20.0);
             });
         });
-        let pill = if copied {
+        let pill = if phase.is_none() {
+            ("", INK_3)
+        } else if copied {
             ("copied", ACCEPT)
         } else if imported {
             ("already imported", INK_3)
@@ -3277,8 +4474,8 @@ impl IngotApp {
         let rendered = self
             .rendered
             .as_ref()
-            .filter(|(key, _)| *key == photo.key)
-            .map(|(_, texture)| texture.clone());
+            .filter(|(key, ..)| *key == photo.key)
+            .map(|(_, texture, _)| texture.clone());
         match rendered {
             Some(texture) => draw_fit(&painter, &texture, rect.shrink(8.0), Color32::WHITE),
             None => {
@@ -3378,7 +4575,7 @@ impl IngotApp {
                             else {
                                 continue;
                             };
-                            let response = self.grid_cell(ui, index, position, cell, height);
+                            let response = self.grid_cell(ui, index, cell, height);
                             if response.double_clicked() {
                                 opened = Some(position);
                             } else if response.clicked() {
@@ -3393,13 +4590,21 @@ impl IngotApp {
         // The grid and clusters scroll to the focus too, and draw after this.
         self.scroll_to_focus = self.is_grid_view() && scroll_focus;
         if let Some(library) = &mut self.library {
-            if let Some(position) = clicked {
+            if self.view == View::Survey
+                && let Some(index) = clicked.and_then(|at| library.visible.get(at).copied())
+            {
+                // The compared photos stay as they are, so only one of them can be
+                // chosen here.
+                if self.survey.contains(&index) {
+                    self.survey_focus = index;
+                }
+            } else if let Some(position) = clicked {
                 let modifiers = ui.input(|input| input.modifiers);
                 library.click(position, modifiers.command, modifiers.shift);
             }
             if let Some(position) = opened {
                 library.jump(position);
-                self.view = View::Loupe;
+                self.set_view(View::Loupe);
             }
         }
     }
@@ -3409,18 +4614,18 @@ impl IngotApp {
         let credentials_exist = self.gdrive_available;
         let form = &mut self.form;
         ui.horizontal(|ui| {
-            let label = ui.label("Import name");
+            let label = form_label(ui, "Import name");
             ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(220.0))
                 .labelled_by(label.id);
         });
         folder_field(ui, "To", &mut form.destination);
         ui.horizontal(|ui| {
-            let label = ui.label("Into subfolder");
+            let label = form_label(ui, "Into subfolder");
             ui.add(egui::TextEdit::singleline(&mut form.subfolder).desired_width(220.0))
                 .labelled_by(label.id);
         });
         ui.horizontal(|ui| {
-            let label = ui.label("Organize");
+            let label = form_label(ui, "Organize");
             egui::ComboBox::from_id_salt("organize")
                 .selected_text(["Into one folder", "By original folders", "By date"][form.organize])
                 .show_ui(ui, |ui| {
@@ -3433,9 +4638,9 @@ impl IngotApp {
         });
         if form.organize == 2 {
             ui.horizontal(|ui| {
-                let label = ui.label("Date format");
+                let label = form_label(ui, "Date format");
                 egui::ComboBox::from_id_salt("date_format")
-                    .selected_text(form.date_format.clone())
+                    .selected_text(date_example(&form.date_format))
                     .show_ui(ui, |ui| {
                         for format in [
                             DateFolders::YEAR_DATE,
@@ -3445,7 +4650,11 @@ impl IngotApp {
                             DateFolders::DATE,
                             DateFolders::COMPACT,
                         ] {
-                            ui.selectable_value(&mut form.date_format, format.to_string(), format);
+                            ui.selectable_value(
+                                &mut form.date_format,
+                                format.to_string(),
+                                date_example(format),
+                            );
                         }
                     })
                     .response
@@ -3457,7 +4666,7 @@ impl IngotApp {
         ui.checkbox(&mut form.rename, "Rename files");
         if form.rename {
             ui.horizontal(|ui| {
-                let label = ui.label("Template");
+                let label = form_label(ui, "Template");
                 ui.text_edit_singleline(&mut form.template)
                     .labelled_by(label.id);
             });
@@ -3467,18 +4676,18 @@ impl IngotApp {
                     .small(),
             );
             ui.horizontal(|ui| {
-                let label = ui.label("Custom text");
+                let label = form_label(ui, "Custom text");
                 ui.text_edit_singleline(&mut form.custom_text)
                     .labelled_by(label.id);
             });
             ui.horizontal(|ui| {
-                let label = ui.label("Start number");
+                let label = form_label(ui, "Start number");
                 ui.add(egui::DragValue::new(&mut form.start_number).range(0..=9_999_999))
                     .labelled_by(label.id);
             });
         }
         ui.horizontal(|ui| {
-            ui.label("Extensions");
+            form_label(ui, "Extensions");
             for (label, case) in [
                 ("As is", ExtensionCase::AsIs),
                 ("lower", ExtensionCase::Lower),
@@ -3491,8 +4700,9 @@ impl IngotApp {
         section(ui, "FILE HANDLING");
         ui.checkbox(&mut form.only_new, "Don't copy suspected duplicates");
         folder_field(ui, "Second copy to", &mut form.second_copy);
+        // Still clickable when ticked, or a remembered tick could never be taken off.
         ui.add_enabled(
-            credentials_exist || self.drive_override.is_some(),
+            credentials_exist || self.drive_override.is_some() || form.gdrive,
             egui::Checkbox::new(
                 &mut form.gdrive,
                 format!("Back up to Google Drive ({DRIVE_ROOT_FOLDER})"),
@@ -3527,50 +4737,60 @@ impl IngotApp {
         let Some(library) = &self.library else {
             return;
         };
-        let keep = library.files_to_keep(keep_unflagged);
-        let plan = plan_removal(&library.replicas, &keep);
-        let removals: Vec<String> = plan
-            .paths()
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect();
+        let files = library.files_to_keep(keep_unflagged);
+        let kept_photos = library.photos_among(&files);
+        let reopened = self.reopened.as_ref();
+        let plan = match reopened {
+            Some(reopened) => plan_removal(&reopened.removable, &reopened.sources_of(&files)),
+            None => plan_removal(&library.replicas, &files),
+        };
+        let removals = plan.paths();
         let already_there = plan.already_there.len();
-        let counts = library.import_counts();
-        let kept_photos = library
-            .photos
-            .iter()
-            .filter(|photo| photo.files.iter().any(|file| keep.contains(file)))
-            .count();
         let unread = library
             .photos
             .iter()
             .flat_map(|photo| photo.files.iter())
-            .filter(|file| !keep.contains(*file) && !library.is_copied(file))
+            .filter(|file| !files.contains(*file) && !library.is_copied(file))
             .count();
-        let drive = self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.drive.is_some());
+        let drive = match (&self.session, reopened) {
+            (Some(session), _) => session.drive.is_some(),
+            (None, Some(reopened)) => reopened.import.gdrive,
+            _ => false,
+        };
+        let (kept, going, stopped) = (
+            kept_photos.to_string(),
+            removals.len().to_string(),
+            unread.to_string(),
+        );
+        let mut stats = vec![
+            (kept, "photos kept", INK),
+            (going, "copies to Trash", REJECT),
+        ];
+        // Nothing is being copied any more in an import that was opened again.
+        if reopened.is_none() {
+            stats.push((stopped, "copies stopped", INK));
+        }
         let mut close = false;
         let mut confirm = false;
-        egui::Modal::new(egui::Id::unique("finalize")).show(ctx, |ui| {
+        let dialog = egui::Modal::new(egui::Id::unique("finalize")).show(ctx, |ui| {
             ui.set_width(520.0);
             ui.label(RichText::new("Finalize import").size(17.0).strong().color(INK));
             ui.label(
-                RichText::new("Keep your picks, take back the rest, and finish the copy.")
-                    .color(INK_3)
-                    .size(12.0),
+                RichText::new(if reopened.is_none() {
+                    "Keep your picks, take back the rest, and finish the copy."
+                } else {
+                    "Keep your picks and take back the rest."
+                })
+                .color(INK_3)
+                .size(12.0),
             );
             ui.add_space(10.0);
-            big_stats(
-                ui,
-                &[
-                    (kept_photos.to_string(), "photos kept", INK),
-                    (removals.len().to_string(), "copies to Trash", REJECT),
-                    (unread.to_string(), "copies stopped", INK),
-                ],
-            );
+            big_stats(ui, &stats);
             ui.add_space(8.0);
+            for note in reopened.iter().flat_map(|reopened| &reopened.notes) {
+                ui.label(RichText::new(note).color(INK_2));
+                ui.add_space(4.0);
+            }
             ui.checkbox(&mut keep_unflagged, "Also keep unflagged photos");
             if kept_photos == 0 {
                 ui.label(
@@ -3585,13 +4805,7 @@ impl IngotApp {
                 ui.label(RichText::new("No copies need to be removed.").color(INK_2));
             } else {
                 ui.label(RichText::new("These go to the Trash:").color(INK_2));
-                egui::ScrollArea::vertical()
-                    .max_height(170.0)
-                    .show(ui, |ui| {
-                        for path in &removals {
-                            ui.label(RichText::new(path).monospace().size(10.5).color(INK_2));
-                        }
-                    });
+                path_list(ui, 170.0, &removals);
             }
             ui.add_space(6.0);
             let mut note = "Only copies this import wrote can go, and only if unchanged. Source files are never touched.".to_string();
@@ -3604,7 +4818,6 @@ impl IngotApp {
                 note.push_str(" Kept photos then upload to Google Drive.");
             }
             ui.label(RichText::new(note).color(INK_3).small());
-            let _ = counts;
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if button(ui, "Keep choosing", ButtonKind::Normal).clicked() {
@@ -3621,6 +4834,7 @@ impl IngotApp {
                 }
             });
         });
+        close |= dialog.should_close();
         if confirm {
             self.finalize = None;
             self.confirm_finalize(keep_unflagged);
@@ -3636,7 +4850,7 @@ impl IngotApp {
             return;
         };
         let mut close = false;
-        egui::Modal::new(egui::Id::unique("finalized")).show(ctx, |ui| {
+        let dialog = egui::Modal::new(egui::Id::unique("finalized")).show(ctx, |ui| {
             ui.set_width(480.0);
             ui.label(
                 RichText::new("Import finalized")
@@ -3690,6 +4904,7 @@ impl IngotApp {
                 close = true;
             }
         });
+        close |= dialog.should_close();
         if close {
             self.finalize_result = None;
         }
@@ -3704,15 +4919,11 @@ impl IngotApp {
             return;
         };
         let plan = plan_removal(&library.replicas, &HashSet::new());
-        let paths: Vec<String> = plan
-            .paths()
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect();
+        let paths = plan.paths();
         let pending = library.import_counts().pending();
         let mut close = false;
         let mut confirm = false;
-        egui::Modal::new(egui::Id::unique("stop")).show(ctx, |ui| {
+        let dialog = egui::Modal::new(egui::Id::unique("stop")).show(ctx, |ui| {
             ui.set_width(500.0);
             ui.label(RichText::new("Stop import").size(17.0).strong().color(INK));
             ui.label(
@@ -3733,13 +4944,7 @@ impl IngotApp {
             ui.add_space(8.0);
             ui.checkbox(&mut remove_copies, "Also move the copies made so far to the Trash");
             if remove_copies {
-                egui::ScrollArea::vertical()
-                    .max_height(150.0)
-                    .show(ui, |ui| {
-                        for path in &paths {
-                            ui.label(RichText::new(path).monospace().size(10.5).color(INK_2));
-                        }
-                    });
+                path_list(ui, 150.0, &paths);
                 ui.label(
                     RichText::new(
                         "Only copies this import wrote, and only if unchanged. Files that were already there and the source stay.",
@@ -3758,6 +4963,7 @@ impl IngotApp {
                 }
             });
         });
+        close |= dialog.should_close();
         if confirm {
             self.stop_dialog = None;
             self.stop_import(remove_copies);
@@ -3777,7 +4983,7 @@ impl IngotApp {
             .as_ref()
             .map_or(0, |library| library.import_counts().copied);
         let mut close = false;
-        egui::Modal::new(egui::Id::unique("stopped")).show(ctx, |ui| {
+        let dialog = egui::Modal::new(egui::Id::unique("stopped")).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.label(RichText::new("Import stopped").size(17.0).strong().color(INK));
             ui.add_space(8.0);
@@ -3796,6 +5002,7 @@ impl IngotApp {
                 close = true;
             }
         });
+        close |= dialog.should_close();
         if close {
             self.stop_result = None;
         }
@@ -3810,10 +5017,10 @@ impl IngotApp {
             .as_ref()
             .map(Library::import_counts)
             .unwrap_or_default();
-        let targets = self.session.as_ref().map_or(0, |s| s.local_targets);
+        let targets = self.session.as_ref().map_or(1, |s| s.local_targets);
         let mut close = false;
         let mut confirm = false;
-        egui::Modal::new(egui::Id::unique("save")).show(ctx, |ui| {
+        let dialog = egui::Modal::new(egui::Id::unique("save")).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.label(RichText::new("Save metadata").size(17.0).strong().color(INK));
             ui.label(
@@ -3847,8 +5054,9 @@ impl IngotApp {
                 }
             });
         });
+        close |= dialog.should_close();
         if confirm {
-            if let Some(library) = &mut self.library {
+            if let Some(library) = &self.library {
                 library.save_all_sidecars();
             }
             self.toast = Some((
@@ -3859,6 +5067,149 @@ impl IngotApp {
         }
         if close {
             self.save_open = false;
+        }
+    }
+
+    fn export_window(&mut self, ctx: &egui::Context) {
+        let Some(mut form) = self.export_form.clone() else {
+            return;
+        };
+        let counts = [
+            ExportScope::Current,
+            ExportScope::Selected,
+            ExportScope::Picks,
+            ExportScope::Shown,
+        ]
+        .map(|scope| (scope, self.export_targets(scope).len()));
+        let current = self
+            .library
+            .as_ref()
+            .and_then(Library::focused)
+            .map(|photo| photo.name.clone())
+            .unwrap_or_default();
+        let (mut close, mut confirm) = (false, false);
+        let dialog = egui::Modal::new(egui::Id::unique("export")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(RichText::new("Export JPEGs").size(17.0).strong().color(INK));
+            ui.label(
+                RichText::new(
+                    "RAW photos are exported with their develop settings. Your originals stay as they are.",
+                )
+                .color(INK_3)
+                .size(12.0),
+            );
+            ui.add_space(10.0);
+            section(ui, "PHOTOS");
+            for (scope, count) in counts {
+                let label = match scope {
+                    ExportScope::Current => format!("This photo, {current}"),
+                    ExportScope::Selected => format!("Selected photos, {count}"),
+                    ExportScope::Picks => format!("All picks, {count}"),
+                    ExportScope::Shown => format!("All photos shown, {count}"),
+                };
+                // One selected photo is the same as this photo.
+                let useful = count > usize::from(scope == ExportScope::Selected);
+                ui.add_enabled_ui(useful, |ui| {
+                    ui.radio_value(&mut form.scope, scope, label);
+                });
+            }
+            ui.add_space(10.0);
+            section(ui, "FILE");
+            ui.horizontal(|ui| {
+                let label = form_label(ui, "Size");
+                let shown = SIZES
+                    .iter()
+                    .find(|(edge, _)| *edge == form.long_edge)
+                    .map_or("Custom", |(_, name)| *name);
+                egui::ComboBox::from_id_salt("export_size")
+                    .selected_text(shown)
+                    .width(200.0)
+                    .show_ui(ui, |ui| {
+                        for (edge, name) in SIZES {
+                            ui.selectable_value(&mut form.long_edge, edge, name);
+                        }
+                    })
+                    .response
+                    .labelled_by(label.id);
+            });
+            ui.horizontal(|ui| {
+                let label = form_label(ui, "Quality");
+                ui.add(egui::Slider::new(&mut form.quality, 50..=100))
+                    .labelled_by(label.id);
+            });
+            ui.add_space(10.0);
+            section(ui, "FOLDER");
+            folder_field(ui, "To", &mut form.folder);
+            ui.label(
+                RichText::new(
+                    "A file that already exists is kept, and the new one gets a number. Camera and lens details are included; location isn't.",
+                )
+                .color(INK_3)
+                .small(),
+            );
+            if let Some(error) = &form.error {
+                ui.label(RichText::new(error).color(REJECT));
+            }
+            ui.add_space(10.0);
+            let count = counts
+                .iter()
+                .find(|(scope, _)| *scope == form.scope)
+                .map_or(0, |(_, count)| *count);
+            ui.horizontal(|ui| {
+                close = button(ui, "Cancel", ButtonKind::Normal).clicked();
+                confirm = ui
+                    .add_enabled_ui(count > 0, |ui| {
+                        button(ui, &format!("Export {count}"), ButtonKind::Primary)
+                    })
+                    .inner
+                    .clicked();
+            });
+        });
+        close |= dialog.should_close();
+        self.export_form = (!close).then_some(form);
+        if confirm {
+            self.start_export();
+        }
+    }
+
+    fn quit_window(&mut self, ctx: &egui::Context) {
+        if !self.quit_dialog {
+            return;
+        }
+        let copying = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.phase == Phase::Copying);
+        let reason = if !self.is_busy() {
+            // It finished while the question was up.
+            self.quit_dialog = false;
+            return;
+        } else if self.export.is_some() {
+            "Photos are still being exported."
+        } else if copying {
+            "Photos are still being copied. What has been copied is safe, and you can open this import again to keep choosing. For the rest you'd have to import the card again."
+        } else {
+            "This import is still being finished. You can open it again and finalize it then."
+        };
+        let (mut stay, mut quit) = (false, false);
+        let dialog = egui::Modal::new(egui::Id::unique("quit")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(RichText::new("Quit Ingot?").size(17.0).strong().color(INK));
+            ui.add_space(8.0);
+            ui.label(RichText::new(reason).color(INK_2));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                stay = button(ui, "Keep working", ButtonKind::Primary).clicked();
+                quit = button(ui, "Quit anyway", ButtonKind::Danger).clicked();
+            });
+        });
+        stay |= dialog.should_close();
+        if quit {
+            self.quit_confirmed = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if stay || quit {
+            self.quit_dialog = false;
         }
     }
 
@@ -3906,17 +5257,8 @@ impl IngotApp {
                     &[(dialog.paths.len().to_string(), "copies to Trash", REJECT)],
                 );
                 ui.add_space(6.0);
-                egui::ScrollArea::vertical()
-                    .max_height(240.0)
-                    .show(ui, |ui| {
-                        for path in &dialog.paths {
-                            ui.label(
-                                RichText::new(path.display().to_string())
-                                    .color(INK_2)
-                                    .small(),
-                            );
-                        }
-                    });
+                let paths: Vec<&Path> = dialog.paths.iter().map(PathBuf::as_path).collect();
+                path_list(ui, 240.0, &paths);
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new("The card and other source files are not touched.")
@@ -3982,10 +5324,14 @@ impl IngotApp {
                         ("L", "Clusters"),
                         ("N", "Compare the selection"),
                         ("Cmd-click, Shift-click", "Select several"),
+                        ("Shift + arrows", "Add to the selection"),
                         ("Cmd+A", "Select all"),
-                        ("Z", "Zoom to 1:1"),
+                        ("Cmd+Z", "Undo a flag, rating or edit"),
+                        ("Cmd+Shift+Z", "Redo"),
+                        ("Z or double-click", "Zoom to 1:1"),
                         ("\\", "Before and after"),
                         ("Cmd+Shift+C / V", "Copy / paste develop settings"),
+                        ("Cmd+Shift+E", "Export JPEGs"),
                         ("Cmd+Shift+I", "New import"),
                         ("Tab", "Hide panels"),
                         ("Esc", "Back"),
@@ -4007,11 +5353,15 @@ impl eframe::App for IngotApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
     }
+
+    fn on_exit(&mut self) {
+        self.shut_down();
+    }
 }
 
 /// Watches for cards in the background: a stat on a slow or sleeping volume must not
 /// hold up a frame. Reports only changes.
-fn spawn_environment_thread(gdrive: PathBuf, tx: mpsc::Sender<Msg>, ctx: egui::Context) {
+fn spawn_environment_thread(gdrive: PathBuf, out: Outbox) {
     std::thread::spawn(move || {
         let mut last = None;
         loop {
@@ -4021,10 +5371,9 @@ fn spawn_environment_thread(gdrive: PathBuf, tx: mpsc::Sender<Msg>, ctx: egui::C
                     cards: now.0.clone(),
                     gdrive: now.1,
                 };
-                if tx.send(message).is_err() {
+                if !out.send(message) {
                     return;
                 }
-                ctx.request_repaint();
                 last = Some(now);
             }
             std::thread::sleep(Duration::from_secs(2));
@@ -4040,14 +5389,11 @@ fn library_stop_sidecars(library: Option<&mut Library>) {
 }
 
 /// Fingerprints images already in memory, so clustering never adds a card read.
-fn spawn_hash_thread(
-    tx: mpsc::Sender<Msg>,
-    ctx: egui::Context,
-) -> mpsc::Sender<(AssetKey, Vec<u8>, bool)> {
-    let (jobs, rx) = mpsc::channel::<(AssetKey, Vec<u8>, bool)>();
+fn spawn_hash_thread() -> mpsc::Sender<HashJob> {
+    let (jobs, rx) = mpsc::channel::<HashJob>();
     std::thread::spawn(move || {
-        for (key, bytes, from_thumb) in rx {
-            let Ok(image) = preview::decompress(&bytes, 64) else {
+        for job in rx {
+            let Ok(image) = preview::decompress(&job.bytes, 64) else {
                 continue;
             };
             let histogram = luma_histogram(&image.pixels);
@@ -4055,13 +5401,10 @@ fn spawn_hash_thread(
             else {
                 continue;
             };
-            if tx
-                .send(Msg::Hashed(key, print, histogram, from_thumb))
-                .is_err()
-            {
+            let message = Msg::Hashed(job.key, print, histogram, job.from_thumb);
+            if !job.out.send(message) {
                 return;
             }
-            ctx.request_repaint();
         }
     });
     jobs
@@ -4075,6 +5418,20 @@ fn luma_histogram(rgb: &[u8]) -> Vec<u32> {
         let luma =
             (u32::from(pixel[0]) * 54 + u32::from(pixel[1]) * 183 + u32::from(pixel[2]) * 19) >> 8;
         bins[luma as usize * HISTOGRAM_BINS / 256] += 1;
+    }
+    bins
+}
+
+fn rgb_histogram(rgb: &[u8]) -> Histogram {
+    let mut bins = [
+        vec![0u32; HISTOGRAM_BINS],
+        vec![0u32; HISTOGRAM_BINS],
+        vec![0u32; HISTOGRAM_BINS],
+    ];
+    for pixel in rgb.chunks_exact(3) {
+        for (channel, value) in bins.iter_mut().zip(pixel) {
+            channel[usize::from(*value) * HISTOGRAM_BINS / 256] += 1;
+        }
     }
     bins
 }
@@ -4143,6 +5500,8 @@ fn apply_style(ctx: &egui::Context) {
     visuals.widgets.inactive.weak_bg_fill = PANEL_3;
     visuals.widgets.hovered.weak_bg_fill = LINE;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+    // Text fields were black on near black, so they didn't look like fields at all.
+    visuals.text_edit_bg_color = Some(PANEL_3);
     ctx.set_visuals_of(egui::Theme::Dark, visuals);
 }
 
@@ -4159,10 +5518,8 @@ fn slider(
     default: f32,
 ) -> bool {
     ui.horizontal(|ui| {
-        ui.add_sized(
-            [66.0, 16.0],
-            egui::Label::new(RichText::new(label).color(INK_2).small()),
-        );
+        label_of_width(ui, RichText::new(label).color(INK_2).size(11.5), 68.0);
+        ui.spacing_mut().slider_width = 134.0;
         let response = ui.add(
             egui::Slider::new(value, range)
                 .max_decimals(2)
@@ -4177,11 +5534,30 @@ fn slider(
     .inner
 }
 
+/// A label of a fixed width, so the fields after it line up.
+fn label_of_width(ui: &mut egui::Ui, text: RichText, width: f32) -> egui::Response {
+    let size = Vec2::new(width, 18.0);
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        ui.set_min_size(size);
+        ui.label(text)
+    })
+    .inner
+}
+
+fn form_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    label_of_width(ui, RichText::new(text).color(INK_2), 98.0)
+}
+
 fn folder_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
     ui.horizontal(|ui| {
-        let label = ui.label(label);
-        ui.add(egui::TextEdit::singleline(value).desired_width(180.0))
-            .labelled_by(label.id);
+        let label = form_label(ui, label);
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .desired_width(180.0)
+                .hint_text("Choose a folder"),
+        )
+        .labelled_by(label.id);
         if ui.button("Choose…").clicked()
             && let Some(folder) = rfd::FileDialog::new().pick_folder()
         {
@@ -4404,7 +5780,7 @@ fn paint_flag_chip(painter: &egui::Painter, rect: Rect, accept: bool) {
     }
 }
 
-fn paint_histogram(painter: &egui::Painter, rect: Rect, bins: &[u32]) {
+fn paint_histogram(painter: &egui::Painter, rect: Rect, bins: &[u32], color: Color32) {
     let peak = bins.iter().copied().max().unwrap_or(0).max(1) as f32;
     let step = rect.width() / bins.len().max(1) as f32;
     for (index, value) in bins.iter().enumerate() {
@@ -4416,7 +5792,7 @@ fn paint_histogram(painter: &egui::Painter, rect: Rect, bins: &[u32]) {
                 Pos2::new(x + step, rect.max.y),
             ),
             CornerRadius::ZERO,
-            Color32::from_white_alpha(36),
+            color,
         );
     }
 }
@@ -4455,6 +5831,14 @@ fn source_row(ui: &mut egui::Ui, source: &Path) -> egui::Response {
     )
 }
 
+/// A date format as it will look, since `%Y/%Y-%m-%d` means nothing to a photographer.
+fn date_example(format: &str) -> String {
+    match DateFolders::new(format) {
+        Ok(_) => chrono::Local::now().format(format).to_string(),
+        Err(_) => format.to_string(),
+    }
+}
+
 /// What a sample photo's path would be, as the design shows under the hierarchy.
 fn form_preview(form: &ImportForm) -> Option<String> {
     let options = form.options().ok()?;
@@ -4476,37 +5860,444 @@ fn form_preview(form: &ImportForm) -> Option<String> {
     ))
 }
 
-/// Draws a texture as large as fits, centered, keeping its shape.
-fn draw_fit(painter: &egui::Painter, texture: &TextureHandle, area: Rect, tint: Color32) {
+/// Where a texture goes when it is as large as fits, centered, keeping its shape.
+fn fitted(texture: &TextureHandle, area: Rect) -> Rect {
     let size = texture.size_vec2();
     let scale = (area.width() / size.x).min(area.height() / size.y);
+    Rect::from_center_size(area.center(), size * scale)
+}
+
+fn draw_fit(painter: &egui::Painter, texture: &TextureHandle, area: Rect, tint: Color32) {
     painter.image(
         texture.id(),
-        Rect::from_center_size(area.center(), size * scale),
+        fitted(texture, area),
         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
         tint,
     );
 }
 
-fn spawn_render_thread(slot: Arc<RenderSlot>, tx: mpsc::Sender<Msg>, ctx: egui::Context) {
-    std::thread::spawn(move || {
-        loop {
-            let (key, base, params) = {
-                let mut job = slot.job.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if let Some(next) = job.take() {
-                        break next;
-                    }
-                    job = slot.wake.wait(job).unwrap_or_else(|e| e.into_inner());
-                }
-            };
-            let result = base.render(&params).map_err(io_err);
-            if tx.send(Msg::Rendered(key, result)).is_err() {
-                return;
+/// Whether a photo's picture was tried and couldn't be made.
+fn library_error(library: Option<&Library>, key: &AssetKey) -> bool {
+    library.is_some_and(|library| library.is_unreadable(key))
+}
+
+fn show_in_finder(path: &Path) {
+    // Selects a file in its folder, and opens a folder itself.
+    let mut open = std::process::Command::new("open");
+    if path.is_file() {
+        open.arg("-R");
+    }
+    let _ = open.arg(path).spawn();
+}
+
+/// A list of paths that may be thousands long. Only the rows on screen are laid out. Long
+/// paths lose their middle, never the file name.
+fn path_list(ui: &mut egui::Ui, height: f32, paths: &[&Path]) {
+    const ROW: f32 = 16.0;
+    let home = dirs::home_dir();
+    egui::ScrollArea::vertical()
+        .max_height(height)
+        .auto_shrink([false, true])
+        .show_rows(ui, ROW, paths.len(), |ui, rows| {
+            for path in &paths[rows] {
+                let text = RichText::new(destination_summary(path, 0, home.as_deref()))
+                    .monospace()
+                    .size(10.5)
+                    .color(INK_2);
+                let size = Vec2::new(ui.available_width(), ROW);
+                let layout = egui::Layout::left_to_right(egui::Align::Center);
+                ui.allocate_ui_with_layout(size, layout, |ui| {
+                    ui.set_min_size(size);
+                    ui.add(egui::Label::new(text).truncate())
+                })
+                .inner
+                .on_hover_text(path.display().to_string());
             }
-            ctx.request_repaint();
+        });
+}
+
+/// Reads a RAW and shrinks it to what the sliders work on.
+fn load_base(job: ReadJob) {
+    let result = (|| {
+        let raw = job.photo.raw.as_ref().ok_or("this photo has no RAW file")?;
+        let sensor = {
+            let _permit = job.engine.card_permit();
+            ingot_develop::load_sensor(raw).map_err(io_err)?
+        };
+        PreviewBase::new(&sensor, PREVIEW_EDGE)
+            .map(Arc::new)
+            .map_err(io_err)
+    })();
+    job.out.send(Msg::Base(job.photo.key, result));
+}
+
+fn load_full(job: ReadJob) {
+    let result = job
+        .engine
+        .read_full_jpeg(&job.photo.key)
+        .map_err(io_err)
+        .and_then(|bytes| decode_jpeg(&bytes, job.photo.orientation));
+    job.out.send(Msg::Full(job.photo.key, result));
+}
+
+/// Lists the photos to open. Runs in the background: a card can take a while to answer.
+fn list_photos(
+    listing: Listing,
+    config: EngineConfig,
+    history_path: PathBuf,
+) -> Result<Listed, ListingProblem> {
+    let mut engine = Engine::new(config);
+    let mut already_imported = HashSet::new();
+    let mut known = Known::default();
+    let mut own_copies = false;
+    let mut past: Vec<SavedCopy> = vec![];
+    let place = match &listing {
+        Listing::Import { source, .. } => source,
+        Listing::Folder(folder) => folder,
+        Listing::Past { import, .. } => &import.destination,
+    };
+    if !place.is_dir() {
+        return Err(ListingProblem::Unusable(format!(
+            "{} isn't there. Is the disk connected?",
+            place.display()
+        )));
+    }
+    match &listing {
+        Listing::Import { source, .. } => {
+            engine.scan_names(source, &ScanOptions::default());
+            already_imported = ImportHistory::open(history_path)
+                .ok()
+                .and_then(|history| {
+                    let options = ImportOptions {
+                        use_file_dates: true,
+                        ..Default::default()
+                    };
+                    plan_import(&engine.scan_response, source, &options, Some(&history)).ok()
+                })
+                .map(|plan| plan.skipped_duplicates.into_iter().collect())
+                .unwrap_or_default();
         }
+        Listing::Folder(folder) => {
+            engine.scan_names(folder, &ScanOptions::default());
+        }
+        Listing::Past { log, import } => {
+            let copies = read_proofs(log)
+                .map_err(|err| ListingProblem::Unusable(err.to_string()))?
+                .unwrap_or_default();
+            if copies.is_empty() {
+                // Made before the copies were noted. The folder may well hold photos that
+                // aren't Ingot's, so nothing is written there.
+                engine.scan_names(&import.destination, &ScanOptions::default());
+            } else {
+                known = known_about(&copies);
+                let mut files: Vec<PathBuf> = copies
+                    .iter()
+                    .filter(|copy| copy.replica.target() == PRIMARY)
+                    .filter_map(|copy| Some(copy.local_path()?.to_path_buf()))
+                    .collect();
+                // The same photo twice on the card shares one copy.
+                files.sort();
+                files.dedup();
+                engine.scan_file_list(&files);
+                own_copies = true;
+                past = copies;
+            }
+        }
+    }
+
+    let importing = matches!(listing, Listing::Import { .. });
+    let (ignored, errors) = {
+        let scan = engine
+            .scan_response
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if scan.assets.is_empty() {
+            let why = match scan.errors.first() {
+                Some(err) => format!("Could not read {}: {err}", place.display()),
+                None => format!("No photos found in {}.", place.display()),
+            };
+            return Err(ListingProblem::Unusable(why));
+        }
+        if !importing {
+            // In a folder the walk saw every sidecar, so only photos that have one cost
+            // a read. A list of files says nothing about its sidecars.
+            let seen: HashSet<&PathBuf> = scan.ignored.iter().collect();
+            for (key, asset) in &scan.assets {
+                let photo = asset.files.get_prioritized().1;
+                if (seen.is_empty() || seen.contains(&sidecar_path(photo)))
+                    && let Some(record) = read_sidecar(photo)
+                {
+                    known.sidecars.insert(key.clone(), record);
+                }
+            }
+        }
+        // Only an import can leave a file behind, so only then is it worth saying.
+        let ignored = if importing { scan.ignored.len() } else { 0 };
+        (ignored, scan.errors.len())
+    };
+
+    if let Listing::Import {
+        source,
+        destinations,
+        check_space: true,
+        only_new,
+    } = &listing
+    {
+        let needed = {
+            let scan = engine
+                .scan_response
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            scan.file_meta
+                .iter()
+                .filter(|(file, _)| !(*only_new && already_imported.contains(*file)))
+                .map(|(_, meta)| meta.size)
+                .sum()
+        };
+        if let Some(why) = space_problem(needed, destinations, |folder| {
+            disk_space(folder).ok().map(|disk| (disk.device, disk.free))
+        }) {
+            return Err(ListingProblem::NoSpace {
+                why,
+                source: source.clone(),
+                destinations: destinations.clone(),
+            });
+        }
+    }
+    let reopened = match listing {
+        Listing::Past { log, import } if own_copies && !import.finalized => {
+            let shown: HashSet<PathBuf> = {
+                let scan = engine
+                    .scan_response
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
+                scan.file_meta.keys().cloned().collect()
+            };
+            Some(Reopened::new(import, &log, past, &shown))
+        }
+        _ => None,
+    };
+    Ok(Listed {
+        engine: Arc::new(engine),
+        already_imported,
+        known,
+        own_copies,
+        reopened,
+        ignored,
+        errors,
+    })
+}
+
+/// What an import's log says about its photos.
+fn known_about(copies: &[SavedCopy]) -> Known {
+    let mut known = Known::default();
+    let mut elsewhere: HashMap<&Path, Vec<PathBuf>> = HashMap::new();
+    for copy in copies {
+        if copy.replica.target() != PRIMARY
+            && let Some(path) = copy.local_path()
+            && path.exists()
+        {
+            let others = elsewhere.entry(copy.replica.source()).or_default();
+            others.push(path.to_path_buf());
+        }
+    }
+    for copy in copies {
+        let Some(path) = copy.local_path() else {
+            continue;
+        };
+        if copy.replica.target() != PRIMARY {
+            continue;
+        }
+        if let Some(key) = &copy.facts.decided_as {
+            let keys = known.decided_as.entry(path.to_path_buf()).or_default();
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+        if let Some(others) = elsewhere.remove(copy.replica.source()) {
+            let copies = known.other_copies.entry(path.to_path_buf()).or_default();
+            copies.extend(others);
+        }
+    }
+    known
+}
+
+/// Moves every copy that isn't of a file in `keep` to the Trash, and notes the outcome.
+fn take_back(
+    replicas: &[VerifiedReplica],
+    keep: &HashSet<PathBuf>,
+    remover: Remover,
+    result: &mut FinalizeResult,
+) {
+    let plan = plan_removal(replicas, keep);
+    result.already_there = plan.already_there.len();
+    let removal = remover(&plan);
+    result.sidecars_trashed = removal.sidecars_trashed.len();
+    for (path, why) in &removal.failures {
+        result.problems.push(format!("{}: {why}", path.display()));
+    }
+    result.trashed = removal.trashed;
+}
+
+/// The end of an import. An error means nothing was removed or recorded.
+fn finalize(
+    mut job: FinalizeJob,
+    history_path: PathBuf,
+    remover: Remover,
+    progress: crossbeam_channel::Sender<ReplicationEvent>,
+) -> Result<FinalizeResult, String> {
+    // Again, though a reopened import did this when it opened: another one may have run
+    // since.
+    leave_shared(&mut job.removable, &job.log).map_err(io_err)?;
+    let keep = &job.keep;
+    let mut result = FinalizeResult {
+        kept_photos: job.kept_photos,
+        problems: job.problems,
+        ..Default::default()
+    };
+    take_back(&job.removable, keep, remover, &mut result);
+
+    // What opening this import again will show.
+    let trashed: HashSet<&Path> = result.trashed.iter().map(PathBuf::as_path).collect();
+    let mut kept = job.copies;
+    kept.retain(|copy| {
+        keep.contains(copy.replica.source())
+            && copy
+                .local_path()
+                .is_some_and(|path| !trashed.contains(path))
     });
+    if let Err(err) = write_proofs(&job.log, &kept) {
+        result.problems.push(format!("Import list: {err}"));
+    }
+
+    let mut uploaded: HashSet<PathBuf> = HashSet::new();
+    if let Some(drive) = job.drive {
+        let mut files = vec![];
+        for copy in &kept {
+            let Some(local) = copy.local_path() else {
+                continue;
+            };
+            if copy.replica.target() != PRIMARY {
+                continue;
+            }
+            let Ok(relative) = local.strip_prefix(&job.destination) else {
+                result.problems.push(format!(
+                    "{} is outside the destination, so it wasn't uploaded",
+                    local.display()
+                ));
+                continue;
+            };
+            files.push(UploadFile {
+                info: FileInfo {
+                    source: copy.replica.source().to_path_buf(),
+                    relative: relative.to_path_buf(),
+                    modified: copy.facts.modified,
+                    src_hash: copy.replica.hash(),
+                },
+                local: local.to_path_buf(),
+            });
+        }
+        let upload = upload_blocking(drive, files, Some(progress));
+        for replica in &upload.verified {
+            uploaded.insert(replica.source().to_path_buf());
+        }
+        result.uploaded = upload.verified.len();
+        for failure in &upload.failures {
+            result.problems.push(failure.error.to_string());
+        }
+    }
+
+    // Only what was kept, and only once it is everywhere it should be.
+    // By target, since a resumed import can reach the same one twice.
+    let mut reached: HashMap<&Path, HashSet<TargetId>> = HashMap::new();
+    for copy in &kept {
+        let targets = reached.entry(copy.replica.source()).or_default();
+        targets.insert(copy.replica.target());
+    }
+    let done: HashMap<&Path, &DuplicateKey> = kept
+        .iter()
+        .filter(|copy| {
+            let source = copy.replica.source();
+            reached[source].len() >= job.local_targets
+                && (!job.wants_drive || uploaded.contains(source))
+        })
+        .filter_map(|copy| Some((copy.replica.source(), copy.facts.duplicate_key.as_ref()?)))
+        .collect();
+    let recorded = ImportHistory::open(history_path)
+        .and_then(|mut history| history.record(done.into_values().cloned()));
+    if let Err(err) = recorded {
+        result.problems.push(format!("Import history: {err}"));
+    }
+    Ok(result)
+}
+
+/// Why `needed` bytes won't fit on every destination, or `None` if they will. Two
+/// destinations on one disk need room for both. A disk that can't be asked is let
+/// through, and the copy itself will tell.
+fn space_problem(
+    needed: u64,
+    destinations: &[PathBuf],
+    disk: impl Fn(&Path) -> Option<(u64, u64)>,
+) -> Option<String> {
+    let disks: Vec<Option<(u64, u64)>> = destinations.iter().map(|to| disk(to)).collect();
+    destinations.iter().zip(&disks).find_map(|(to, at)| {
+        let (device, free) = (*at)?;
+        let copies = disks
+            .iter()
+            .flatten()
+            .filter(|(other, _)| *other == device)
+            .count() as u64;
+        let total = needed.saturating_mul(copies);
+        (total > free).then(|| {
+            format!(
+                "There isn't enough space for {}: the photos need {}, and {} is free.",
+                to.display(),
+                format_size(total),
+                format_size(free)
+            )
+        })
+    })
+}
+
+/// The real path of a folder that may not exist yet: its nearest existing parent is
+/// resolved, so links and letter case can't hide where it is.
+fn resolved(path: &Path) -> PathBuf {
+    let mut rest = vec![];
+    let mut at = path;
+    loop {
+        if let Ok(real) = at.canonicalize() {
+            return rest.iter().rev().fold(real, |path, part| path.join(part));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                at = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+fn is_inside(child: &Path, parent: &Path) -> bool {
+    resolved(child).starts_with(resolved(parent))
+}
+
+/// Whether writing to `folder` would write to the source: inside the folder being
+/// imported, or anywhere on a camera card.
+fn on_source(folder: &Path, source: &Path) -> bool {
+    if is_inside(folder, source) {
+        return true;
+    }
+    let source = resolved(source);
+    source
+        .ancestors()
+        .find(|at| {
+            at.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("DCIM"))
+        })
+        .and_then(Path::parent)
+        .filter(|card| card.parent() == Some(Path::new("/Volumes")))
+        .is_some_and(|card| resolved(folder).starts_with(card))
 }
 
 #[cfg(test)]
@@ -4527,6 +6318,7 @@ mod tests {
             triage: tmp.path().join("triage.jsonl"),
             history: tmp.path().join("history.jsonl"),
             imports: tmp.path().join("imports.json"),
+            settings: tmp.path().join("settings.json"),
             gdrive: tmp.path().join("missing-gdrive.json"),
         }
     }
@@ -5105,6 +6897,881 @@ mod tests {
         assert_eq!(saved.exposure, 1.0);
     }
 
+    /// A second card, with a different photo at the same path as one on the first.
+    fn put_card(at: &Path, from: &str, to: &str, taken: u64) {
+        let _ = std::fs::remove_dir_all(at);
+        std::fs::create_dir_all(at).unwrap();
+        std::fs::copy(fixture().join(from), at.join(to)).unwrap();
+        // The fixtures all carry the time they were checked out.
+        let taken = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + taken);
+        let file = std::fs::File::options().write(true).open(at.join(to));
+        file.unwrap().set_modified(taken).unwrap();
+    }
+
+    fn picture_of(harness: &mut Harness<'static, IngotApp>, index: usize) -> [usize; 2] {
+        for _ in 0..400 {
+            harness.step();
+            let app = harness.state_mut();
+            let photo = app.library.as_ref().unwrap().photos[index].clone();
+            if let Some(texture) = app.texture_for(&photo, false) {
+                return texture.size();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("no picture arrived");
+    }
+
+    #[test]
+    fn a_second_card_with_the_same_file_names_shows_its_own_photos_and_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let card = tmp.path().join("EOS_DIGITAL/DCIM");
+        // A portrait first, then a landscape under the same name.
+        put_card(&card, "IMG_1800.JPG", "IMG_0001.JPG", 0);
+        let mut harness = harness(&tmp, None);
+        harness.state_mut().form.destination = tmp.path().join("a").display().to_string();
+        harness.state_mut().choose_source(card.clone());
+        wait_until(&mut harness, "the first card", |app| {
+            app.previews_done && all_copied(app)
+        });
+        let [width, height] = picture_of(&mut harness, 0);
+        assert!(height > width);
+        harness.state_mut().params.exposure = 3.0;
+        harness.state_mut().commit_params();
+        harness.step();
+
+        put_card(&card, "IMG_1868.JPG", "IMG_0001.JPG", 3600);
+        harness.state_mut().form.destination = tmp.path().join("b").display().to_string();
+        harness.state_mut().choose_source(card);
+        wait_until(&mut harness, "the second card", |app| {
+            app.library.is_some() && app.previews_done
+        });
+        let [width, height] = picture_of(&mut harness, 0);
+        assert!(width > height, "the first card's photo is still showing");
+        assert_eq!(harness.state().params, DevelopParams::default());
+    }
+
+    #[test]
+    fn late_results_from_the_folder_before_are_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut harness = imported(&tmp, &tmp.path().join("photos"));
+        wait_until(&mut harness, "previews", |app| app.previews_done);
+        let before = harness.state().outbox();
+        harness.state_mut().opened += 1;
+        harness.state_mut().previews_done = false;
+        before.send(Msg::Load(LoadEvent::PreviewsDone));
+        harness.step();
+        assert!(!harness.state().previews_done);
+        harness
+            .state()
+            .outbox()
+            .send(Msg::Load(LoadEvent::PreviewsDone));
+        harness.step();
+        assert!(harness.state().previews_done);
+    }
+
+    #[test]
+    fn culling_keys_still_work_after_tab_hides_the_panels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut harness = imported(&tmp, &tmp.path().join("photos"));
+        harness.step();
+        harness.key_press(Key::Tab);
+        for _ in 0..4 {
+            harness.step();
+        }
+        assert!(!harness.state().show_panels);
+        harness.key_press(Key::Num5);
+        harness.step();
+        // Space would otherwise press whichever button Tab had reached.
+        harness.key_press(Key::Space);
+        harness.step();
+        harness.step();
+        let counts = harness.state().library.as_ref().unwrap().import_counts();
+        assert_eq!((counts.rated, counts.picks), (1, 1));
+        assert!(!harness.state().import_open);
+    }
+
+    #[test]
+    fn before_and_after_shows_the_photo_without_its_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut harness = imported(&tmp, &tmp.path().join("photos"));
+        focus_on(&mut harness, "IMG_1939.CR2");
+        harness.key_press(Key::D);
+        wait_until(&mut harness, "the first render", |app| {
+            app.rendered.is_some()
+        });
+        let histogram = |app: &IngotApp| {
+            app.rendered
+                .as_ref()
+                .map(|(_, _, histogram)| histogram.clone())
+        };
+        let plain = histogram(harness.state());
+
+        harness.state_mut().params.exposure = 3.0;
+        harness.state_mut().commit_params();
+        wait_until(&mut harness, "the edit", |app| histogram(app) != plain);
+        harness.key_press(Key::Backslash);
+        wait_until(&mut harness, "before", |app| histogram(app) == plain);
+        harness.key_press(Key::Backslash);
+        wait_until(&mut harness, "after", |app| histogram(app) != plain);
+    }
+
+    #[test]
+    fn a_photo_that_cannot_be_zoomed_is_read_once_and_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let card = tmp.path().join("card");
+        std::fs::create_dir_all(&card).unwrap();
+        std::fs::write(card.join("BAD.JPG"), b"not a photo").unwrap();
+        let mut harness = harness(&tmp, None);
+        harness.state_mut().open_folder(card);
+        wait_until(&mut harness, "the folder", |app| app.previews_done);
+        harness.key_press(Key::Z);
+        wait_until(&mut harness, "the failure", |app| app.full_error.is_some());
+        for _ in 0..5 {
+            harness.step();
+            assert!(harness.state().full_loading.is_none(), "it tried again");
+        }
+    }
+
+    #[test]
+    fn rejecting_in_compare_rejects_one_photo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut harness = imported(&tmp, &tmp.path().join("photos"));
+        harness.state_mut().library.as_mut().unwrap().select_all();
+        harness.key_press(Key::N);
+        harness.step();
+        harness.key_press(Key::ArrowRight);
+        harness.step();
+        harness.key_press(Key::X);
+        harness.step();
+        let app = harness.state();
+        let library = app.library.as_ref().unwrap();
+        assert_eq!(library.import_counts().rejects, 1);
+        assert_eq!(
+            library.decisions(&library.photos[1].key).1,
+            TriageState::Rejected
+        );
+        // Still comparing all three, on the same one.
+        assert_eq!((app.survey.len(), app.survey_focus), (3, 1));
+    }
+
+    #[test]
+    fn undo_brings_a_rejected_photo_back_into_the_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("photos");
+        let mut harness = imported_on_card_at(&tmp, &dest, 8_000_000);
+        harness.state_mut().library.as_mut().unwrap().jump(2);
+        harness.key_press(Key::X);
+        harness.step();
+        let rejects = |harness: &Harness<'static, IngotApp>| {
+            let library = harness.state().library.as_ref().unwrap();
+            library.import_counts().rejects
+        };
+        assert_eq!(rejects(&harness), 1);
+        let command = egui::Modifiers::COMMAND;
+        harness.key_press_modifiers(command, Key::Z);
+        harness.step();
+        assert_eq!(rejects(&harness), 0);
+        wait_until(&mut harness, "every file", |app| {
+            all_copied(app) && files_in(&dest).len() == 4
+        });
+    }
+
+    #[test]
+    fn settings_paste_onto_the_whole_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut harness = imported(&tmp, &tmp.path().join("photos"));
+        harness.step();
+        harness.state_mut().params.exposure = 2.0;
+        harness.state_mut().commit_params();
+        harness.step();
+        let both = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        harness.key_press_modifiers(both, Key::C);
+        harness.step();
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+        harness.step();
+        harness.key_press_modifiers(both, Key::V);
+        harness.step();
+        harness.step();
+        let library = harness.state().library.as_ref().unwrap();
+        for photo in &library.photos {
+            assert_eq!(
+                library.develop_params(photo).exposure,
+                2.0,
+                "{}",
+                photo.name
+            );
+        }
+    }
+
+    #[test]
+    fn an_import_can_be_opened_again_with_its_ratings_after_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("photos");
+        // Something else in the same folder, which isn't part of the import.
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::copy(fixture().join("IMG_1868.JPG"), dest.join("OTHER.JPG")).unwrap();
+        {
+            let mut harness = harness(&tmp, None);
+            harness.state_mut().remover = delete_for_test;
+            // Renaming changes what the saved ratings are found by.
+            harness.state_mut().form.rename = true;
+            harness.state_mut().form.template = "trip-{seq:3}".to_string();
+            harness.state_mut().form.destination = dest.display().to_string();
+            harness.state_mut().choose_source(fixture());
+            wait_until(&mut harness, "start", |app| app.session.is_some());
+            pick(&mut harness, "IMG_1800.CR2");
+            harness.state_mut().library.as_mut().unwrap().rate(4, false);
+            finalize(&mut harness, false);
+            harness.state_mut().shut_down();
+        }
+
+        let mut harness = harness(&tmp, None);
+        // The destination is remembered, so the next import needs only a source.
+        assert_eq!(harness.state().form.destination, dest.display().to_string());
+        let id = harness.state().imports.entries[0].id;
+        harness.state_mut().open_import(id);
+        wait_until(&mut harness, "the import", |app| app.previews_done);
+        let app = harness.state();
+        assert!(app.session.is_none());
+        let library = app.library.as_ref().unwrap();
+        assert_eq!(library.photos.len(), 1);
+        let photo = library.photos[0].clone();
+        assert_eq!(photo.files.len(), 2);
+        assert_eq!(library.decisions(&photo.key), (4, TriageState::Accepted));
+
+        // Culling carries on, and lands in the sidecar beside the copies.
+        harness.key_press(Key::Num2);
+        harness.step();
+        let library = harness.state().library.as_ref().unwrap();
+        library.sidecars_flushed().recv().unwrap();
+        let record = ingot_core::read_sidecar(&photo.files[0]).unwrap();
+        assert_eq!(record.rating, 2);
+    }
+
+    #[test]
+    fn an_import_cut_short_can_still_be_opened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("photos");
+        {
+            let mut harness = imported(&tmp, &dest);
+            wait_until(&mut harness, "the copy", all_copied);
+        }
+        let mut harness = harness(&tmp, None);
+        let id = harness.state().imports.entries[0].id;
+        harness.state_mut().open_import(id);
+        wait_until(&mut harness, "the import", |app| app.library.is_some());
+        assert_eq!(harness.state().library.as_ref().unwrap().photos.len(), 3);
+        assert!(harness.state().reopened.is_some());
+    }
+
+    #[test]
+    fn an_old_import_without_a_file_list_opens_but_nothing_is_written_beside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("photos");
+        std::fs::create_dir_all(&folder).unwrap();
+        // Not necessarily Ingot's copy: without a list there is no telling.
+        std::fs::copy(fixture().join("IMG_1868.JPG"), folder.join("A.JPG")).unwrap();
+        let mut harness = harness(&tmp, None);
+        let entry = ImportEntry {
+            id: 5,
+            name: "Old".into(),
+            destination: folder.clone(),
+            photos: 1,
+            finalized: false,
+            second_copy: None,
+            gdrive: false,
+        };
+        harness.state_mut().imports.add(entry).unwrap();
+        harness.state_mut().open_import(5);
+        wait_until(&mut harness, "the import", |app| app.library.is_some());
+        harness.key_press(Key::Num5);
+        harness.key_press(Key::A);
+        harness.step();
+        let library = harness.state().library.as_ref().unwrap();
+        assert_eq!(library.import_counts().rated, 1);
+        assert!(!library.auto_advance);
+        library.sidecars_flushed().recv().unwrap();
+        assert!(!folder.join("A.xmp").exists());
+        // Without proofs there is nothing Finalize may take back.
+        assert!(harness.state().reopened.is_none());
+
+        // How the photographer works carries over to the next folder.
+        harness.state_mut().open_folder(fixture());
+        wait_until(&mut harness, "the folder", |app| app.library.is_some());
+        assert!(!harness.state().library.as_ref().unwrap().auto_advance);
+    }
+
+    #[test]
+    fn opening_a_folder_copies_nothing_and_writes_nothing_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("old photos");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::copy(fixture().join("IMG_1868.JPG"), folder.join("A.JPG")).unwrap();
+        let mut harness = harness(&tmp, None);
+        harness.state_mut().open_folder(folder.clone());
+        wait_until(&mut harness, "the folder", |app| app.previews_done);
+        harness.key_press(Key::Num5);
+        harness.key_press(Key::P);
+        harness.step();
+        let app = harness.state();
+        assert!(app.session.is_none() && app.imports.entries.is_empty());
+        let library = app.library.as_ref().unwrap();
+        assert_eq!(library.import_counts().picks, 1);
+        library.sidecars_flushed().recv().unwrap();
+        let names: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+
+        // The next visit remembers.
+        harness.state_mut().open_folder(folder);
+        wait_until(&mut harness, "the folder again", |app| {
+            app.library.is_some()
+        });
+        let library = harness.state().library.as_ref().unwrap();
+        assert_eq!(library.import_counts().rated, 1);
+    }
+
+    #[test]
+    fn folders_that_cannot_be_opened_say_why_and_start_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let mut harness = harness(&tmp, None);
+        harness.state_mut().form.destination = tmp.path().join("out").display().to_string();
+        for (source, why) in [
+            (empty, "No photos found"),
+            (tmp.path().join("unplugged"), "Is the disk connected?"),
+        ] {
+            harness.state_mut().choose_source(source);
+            wait_until(&mut harness, "the answer", |app| !app.scanning);
+            let app = harness.state();
+            assert!(app.form.error.as_ref().unwrap().contains(why));
+            assert!(app.library.is_none() && app.session.is_none());
+            assert!(app.imports.entries.is_empty());
+        }
+        assert!(!tmp.path().join("out").exists());
+    }
+
+    #[test]
+    fn a_destination_on_the_source_or_not_a_full_path_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut harness = harness(&tmp, None);
+        let mut refused = |destination: String, second: String| {
+            let app = harness.state_mut();
+            app.form.destination = destination;
+            app.form.second_copy = second;
+            app.choose_source(fixture());
+            assert!(!app.scanning, "it started");
+            app.form.error.clone().unwrap()
+        };
+        let inside = fixture().join("copies").display().to_string();
+        let fine = tmp.path().join("a").display().to_string();
+        assert!(refused(inside.clone(), String::new()).contains("never writes there"));
+        assert!(refused(fine.clone(), inside).contains("never writes there"));
+        assert!(refused(fine.clone(), fine).contains("same folder"));
+        assert!(refused("Photos".into(), String::new()).contains("full folder path"));
+        assert!(!fixture().join("copies").exists());
+    }
+
+    #[test]
+    fn a_camera_card_is_off_limits_as_a_whole() {
+        let source = Path::new("/Volumes/EOS_DIGITAL/DCIM/100CANON");
+        assert!(on_source(Path::new("/Volumes/EOS_DIGITAL/backup"), source));
+        assert!(!on_source(Path::new("/Volumes/Photos/backup"), source));
+        // One folder of an ordinary disk to another is fine.
+        let folder = Path::new("/Volumes/Photos/old");
+        assert!(!on_source(Path::new("/Volumes/Photos/new"), folder));
+        assert!(on_source(Path::new("/Volumes/Photos/old/new"), folder));
+    }
+
+    #[test]
+    fn a_full_disk_is_noticed_before_copying() {
+        let folders = [PathBuf::from("/a"), PathBuf::from("/b")];
+        let disks = |a, b| move |path: &Path| Some(if path == Path::new("/a") { a } else { b });
+        assert_eq!(space_problem(50, &folders, disks((1, 60), (2, 60))), None);
+        // Two copies on one disk need twice the room.
+        assert!(space_problem(50, &folders, disks((1, 60), (1, 60))).is_some());
+        let why = space_problem(
+            50_000_000,
+            &folders,
+            disks((1, 60_000_000), (2, 10_000_000)),
+        );
+        assert!(why.unwrap().contains("/b"));
+        assert_eq!(space_problem(u64::MAX, &folders, |_| None), None);
+    }
+
+    #[test]
+    fn picks_export_with_their_edits_and_never_to_the_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("exports");
+        let mut harness = imported(&tmp, &tmp.path().join("photos"));
+        // Edited and picked, then left out of the export itself: developing a whole RAW
+        // takes half a minute in a debug build, and `export.rs` tests that.
+        pick(&mut harness, "IMG_1939.CR2");
+        harness.step();
+        harness.state_mut().params.exposure = 2.0;
+        harness.state_mut().commit_params();
+        harness.step();
+        let items = harness.state().export_items(ExportScope::Picks);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].params.exposure, 2.0);
+        assert!(items[0].raw.is_some());
+        harness.state_mut().apply_flag(TriageState::Pending, false);
+
+        pick(&mut harness, "IMG_1868.JPG");
+        harness.state_mut().open_export();
+        harness.step();
+        {
+            let form = harness.state_mut().export_form.as_mut().unwrap();
+            form.scope = ExportScope::Picks;
+            form.long_edge = Some(1080);
+            form.folder = fixture().join("exports").display().to_string();
+        }
+        harness.state_mut().start_export();
+        let error = harness.state().export_form.as_ref().unwrap().error.clone();
+        assert!(error.unwrap().contains("card"));
+        assert!(!fixture().join("exports").exists());
+
+        harness.state_mut().export_form.as_mut().unwrap().folder = out.display().to_string();
+        harness.state_mut().start_export();
+        assert!(harness.state().is_busy());
+        wait_until(&mut harness, "the export", |app| app.export.is_none());
+        assert_eq!(files_in(&out), ["IMG_1868.jpg"]);
+        assert_eq!(harness.state().settings.export_long_edge, Some(1080));
+    }
+
+    #[test]
+    fn quitting_asks_only_while_something_is_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut harness = imported_on_card_at(&tmp, &tmp.path().join("photos"), 1_000_000);
+        assert!(harness.state().is_busy());
+        harness.state_mut().quit_dialog = true;
+        for _ in 0..4 {
+            harness.step();
+        }
+        harness.get_by_label_contains("still being copied");
+        harness.get_by_label("Keep working").click();
+        harness.step();
+        harness.step();
+        assert!(!harness.state().quit_dialog && !harness.state().quit_confirmed);
+
+        // Esc is the safe way out of any dialog.
+        harness.state_mut().finalize = Some(FinalizeDialog {
+            keep_unflagged: false,
+        });
+        harness.state_mut().quit_dialog = true;
+        for _ in 0..4 {
+            harness.key_press(Key::Escape);
+            harness.step();
+            harness.step();
+        }
+        assert!(harness.state().finalize.is_none() && !harness.state().quit_dialog);
+        assert_eq!(phase(&harness), Phase::Copying);
+
+        // Once everything is copied there is nothing to lose: Finalize can wait.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut harness = imported(&tmp, &tmp.path().join("photos"));
+        wait_until(&mut harness, "the copy", all_copied);
+        assert!(!harness.state().is_busy());
+    }
+
+    /// Starts Ingot again and opens the first import on the list.
+    fn reopened(tmp: &TempDir) -> Harness<'static, IngotApp> {
+        let mut harness = harness(tmp, None);
+        harness.state_mut().remover = delete_for_test;
+        let id = harness.state().imports.entries[0].id;
+        harness.state_mut().open_import(id);
+        wait_until(&mut harness, "the import", |app| app.library.is_some());
+        harness
+    }
+
+    fn finalize_again(harness: &mut Harness<'static, IngotApp>, keep_unflagged: bool) {
+        assert!(harness.state().reopened.is_some());
+        harness.state_mut().confirm_finalize(keep_unflagged);
+        assert!(harness.state().is_busy());
+        wait_until(harness, "finalize", |app| {
+            app.finalize_result.is_some() && !app.scanning
+        });
+    }
+
+    #[test]
+    fn an_import_closed_before_finalize_can_be_finalized_after_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dest, second) = (tmp.path().join("photos"), tmp.path().join("backup"));
+        // Not part of the import, so never to be touched.
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::copy(fixture().join("IMG_1868.JPG"), dest.join("OTHER.JPG")).unwrap();
+        {
+            let mut harness = harness(&tmp, None);
+            let form = &mut harness.state_mut().form;
+            form.rename = true;
+            form.template = "trip-{seq:3}".to_string();
+            form.second_copy = second.display().to_string();
+            form.destination = dest.display().to_string();
+            harness.state_mut().choose_source(fixture());
+            wait_until(&mut harness, "start", |app| app.session.is_some());
+            pick(&mut harness, "IMG_1800.CR2");
+            wait_until(&mut harness, "the copy", all_copied);
+            harness.state_mut().shut_down();
+        }
+        assert_eq!((files_in(&dest).len(), files_in(&second).len()), (5, 4));
+        // The pick has to be found by the photo's name on the card, not only in a sidecar.
+        for dir in [&dest, &second] {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                if entry.path().extension().is_some_and(|e| e == "xmp") {
+                    std::fs::remove_file(entry.path()).unwrap();
+                }
+            }
+        }
+
+        let mut harness = reopened(&tmp);
+        let library = harness.state().library.as_ref().unwrap();
+        assert_eq!(library.photos.len(), 3);
+        assert_eq!(library.import_counts().picks, 1);
+        let picked = library
+            .photos
+            .iter()
+            .find(|photo| library.decisions(&photo.key).1 == TriageState::Accepted)
+            .unwrap()
+            .clone();
+        assert_eq!(picked.files.len(), 2);
+
+        // A rating given now reaches the second copy too.
+        focus_on(&mut harness, &picked.name);
+        let library = harness.state_mut().library.as_mut().unwrap();
+        library.rate(5, false);
+        library.sidecars_flushed().recv().unwrap();
+        let sidecar = Path::new(&picked.name).with_extension("xmp");
+        for dir in [&dest, &second] {
+            let record = read_sidecar(&dir.join(&sidecar)).unwrap();
+            assert_eq!((record.rating, record.state), (5, TriageState::Accepted));
+        }
+
+        // The window says what will go before anything does.
+        harness.state_mut().finalize = Some(FinalizeDialog {
+            keep_unflagged: false,
+        });
+        for _ in 0..4 {
+            harness.step();
+        }
+        harness.get_by_label("4");
+        harness.get_by_label("copies to Trash");
+        harness.state_mut().finalize = None;
+        finalize_again(&mut harness, false);
+
+        let mut kept: Vec<String> = picked
+            .files
+            .iter()
+            .map(|file| file.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        kept.sort();
+        assert_eq!(files_in(&second), kept);
+        kept.insert(0, "OTHER.JPG".to_string());
+        assert_eq!(files_in(&dest), kept);
+        assert_eq!(files_in(&fixture()).len(), 4);
+
+        let app = harness.state();
+        let result = app.finalize_result.as_ref().unwrap();
+        assert_eq!((result.kept_photos, result.trashed.len()), (1, 4));
+        assert!(result.problems.is_empty(), "{:?}", result.problems);
+        let entry = &app.imports.entries[0];
+        assert!(entry.finalized);
+        assert_eq!(entry.photos, 1);
+        // What is on screen is what is left, and it can't be finalized twice.
+        assert_eq!(app.library.as_ref().unwrap().photos.len(), 1);
+        assert!(app.reopened.is_none());
+
+        // Only what was kept counts as imported.
+        let history = std::fs::read_to_string(tmp.path().join("history.jsonl")).unwrap();
+        assert_eq!(history.lines().count(), 2);
+        assert!(history.to_lowercase().contains("img_1800"));
+    }
+
+    #[test]
+    fn a_reopened_import_leaves_what_another_import_counts_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("photos");
+        {
+            let mut harness = imported(&tmp, &dest);
+            pick(&mut harness, "IMG_1939.CR2");
+            wait_until(&mut harness, "the copy", all_copied);
+            harness.state_mut().shut_down();
+        }
+        // The same card imported again to the same place. It finds everything there.
+        {
+            let mut harness = imported(&tmp, &dest);
+            wait_until(&mut harness, "the copy", all_copied);
+            harness.state_mut().shut_down();
+        }
+        let mut harness = reopened(&tmp);
+        finalize_again(&mut harness, false);
+        assert_eq!(files_in(&dest).len(), 4);
+        let result = harness.state().finalize_result.clone().unwrap();
+        assert_eq!((result.trashed.len(), result.already_there), (0, 3));
+    }
+
+    #[test]
+    fn a_reopened_import_touches_nothing_it_cannot_show() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dest, second) = (tmp.path().join("photos"), tmp.path().join("backup"));
+        {
+            let mut harness = harness(&tmp, None);
+            harness.state_mut().form.second_copy = second.display().to_string();
+            harness.state_mut().form.destination = dest.display().to_string();
+            harness.state_mut().choose_source(fixture());
+            wait_until(&mut harness, "start", |app| app.session.is_some());
+            pick(&mut harness, "IMG_1939.CR2");
+            wait_until(&mut harness, "the copy", all_copied);
+            harness.state_mut().shut_down();
+        }
+        // Lost from the first disk, so the second copy is the only one left.
+        std::fs::remove_file(dest.join("IMG_1868.JPG")).unwrap();
+        let mut harness = reopened(&tmp);
+        finalize_again(&mut harness, false);
+        assert_eq!(files_in(&dest), ["IMG_1939.CR2"]);
+        assert_eq!(files_in(&second), ["IMG_1868.JPG", "IMG_1939.CR2"]);
+    }
+
+    #[test]
+    fn a_second_disk_that_is_not_connected_is_said_and_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dest, second) = (tmp.path().join("photos"), tmp.path().join("backup"));
+        {
+            let mut harness = harness(&tmp, None);
+            harness.state_mut().form.second_copy = second.display().to_string();
+            harness.state_mut().form.destination = dest.display().to_string();
+            harness.state_mut().choose_source(fixture());
+            wait_until(&mut harness, "start", |app| app.session.is_some());
+            pick(&mut harness, "IMG_1939.CR2");
+            wait_until(&mut harness, "the copy", all_copied);
+            harness.state_mut().shut_down();
+        }
+        let away = tmp.path().join("unplugged");
+        std::fs::rename(&second, &away).unwrap();
+        let mut harness = reopened(&tmp);
+        harness.state_mut().finalize = Some(FinalizeDialog {
+            keep_unflagged: false,
+        });
+        for _ in 0..4 {
+            harness.step();
+        }
+        harness.get_by_label_contains("isn't connected");
+        harness.state_mut().finalize = None;
+        finalize_again(&mut harness, false);
+        assert_eq!(files_in(&dest), ["IMG_1939.CR2"]);
+        assert_eq!(files_in(&away).len(), 4);
+    }
+
+    #[test]
+    fn a_reopened_import_sends_drive_only_what_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dest, drive_root) = (tmp.path().join("photos"), tmp.path().join("drive"));
+        let drive = || -> Arc<dyn ReplicationTarget> {
+            Arc::new(LocalTarget::new(
+                TargetId(DRIVE_TARGET_ID),
+                Target {
+                    root: drive_root.clone(),
+                    kind: TargetKind::Network,
+                    write_permits: 2,
+                },
+            ))
+        };
+        {
+            let mut harness = harness(&tmp, None);
+            harness.state_mut().drive_override = Some(drive());
+            harness.state_mut().form.gdrive = true;
+            harness.state_mut().form.destination = dest.display().to_string();
+            harness.state_mut().choose_source(fixture());
+            wait_until(&mut harness, "start", |app| app.session.is_some());
+            pick(&mut harness, "IMG_1939.CR2");
+            wait_until(&mut harness, "the copy", all_copied);
+            harness.state_mut().shut_down();
+        }
+        // Not signed in any more: said before, and nothing counts as finished.
+        let harness_without = reopened(&tmp);
+        let notes = &harness_without.state().reopened.as_ref().unwrap().notes;
+        assert!(notes.iter().any(|note| note.contains("Google Drive")));
+        drop(harness_without);
+
+        let mut harness = harness(&tmp, None);
+        harness.state_mut().remover = delete_for_test;
+        harness.state_mut().drive_override = Some(drive());
+        let id = harness.state().imports.entries[0].id;
+        harness.state_mut().open_import(id);
+        wait_until(&mut harness, "the import", |app| app.library.is_some());
+        assert!(files_in(&drive_root).is_empty());
+        finalize_again(&mut harness, false);
+        assert_eq!(files_in(&drive_root), ["IMG_1939.CR2"]);
+        assert_eq!(files_in(&dest), ["IMG_1939.CR2"]);
+    }
+
+    #[test]
+    fn finalize_removes_nothing_if_it_cannot_tell_what_is_shared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("photos");
+        let mut harness = imported(&tmp, &dest);
+        pick(&mut harness, "IMG_1939.CR2");
+        wait_until(&mut harness, "the copy", all_copied);
+        let unreadable = tmp.path().join("imports/broken.jsonl");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        harness.state_mut().confirm_finalize(false);
+        wait_until(&mut harness, "the refusal", |app| {
+            app.session.as_ref().unwrap().phase == Phase::Stopped
+        });
+        assert_eq!(files_in(&dest).len(), 4);
+        assert!(!harness.state().imports.entries[0].finalized);
+
+        std::fs::remove_dir(&unreadable).unwrap();
+        finalize(&mut harness, false);
+        assert_eq!(files_in(&dest), ["IMG_1939.CR2"]);
+    }
+
+    #[test]
+    fn a_file_that_missed_its_second_copy_does_not_count_as_imported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let replica = |target| {
+            let root = tmp.path().join("photos");
+            let file = root.join("A.JPG");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(&file, b"photo").unwrap();
+            let log = tmp.path().join("one.jsonl");
+            let hash = "0".repeat(64);
+            let at = r#"{"secs_since_epoch":1000,"nanos_since_epoch":0}"#;
+            let line = format!(
+                r#"{{"source":"/card/A.JPG","target":{target},"copy":{file:?},"size":5,"newly_written":true,"verified_at":{at},"hash":"{hash}","modified":null,"duplicate_key":{{"name":"a.jpg","taken":"2026-01-10T12:00:00","size":5}},"decided_as":null}}"#
+            );
+            std::fs::write(&log, line).unwrap();
+            read_proofs(&log).unwrap().unwrap().remove(0)
+        };
+        let history = tmp.path().join("history.jsonl");
+        let run = |copies: Vec<SavedCopy>| {
+            let job = FinalizeJob {
+                copies,
+                removable: vec![],
+                keep: HashSet::from([PathBuf::from("/card/A.JPG")]),
+                kept_photos: 1,
+                destination: tmp.path().join("photos"),
+                local_targets: 2,
+                wants_drive: false,
+                drive: None,
+                log: tmp.path().join("imports/1.jsonl"),
+                problems: vec![],
+            };
+            let (progress, _events) = crossbeam_channel::unbounded();
+            let result = super::finalize(job, history.clone(), delete_for_test, progress).unwrap();
+            assert!(result.problems.is_empty(), "{:?}", result.problems);
+            std::fs::read_to_string(&history).unwrap_or_default()
+        };
+        // Twice on the first disk, as after a stop and resume, is still one disk.
+        assert_eq!(run(vec![replica(1), replica(1)]), "");
+        assert_eq!(run(vec![replica(1), replica(2)]).lines().count(), 1);
+    }
+
+    #[test]
+    fn picking_one_of_two_identical_photos_keeps_their_shared_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let card = tmp.path().join("card");
+        for folder in ["100CANON", "101CANON"] {
+            std::fs::create_dir_all(card.join(folder)).unwrap();
+            for name in ["IMG_1868.JPG", "IMG_1800.JPG"] {
+                std::fs::copy(fixture().join(name), card.join(folder).join(name)).unwrap();
+            }
+        }
+        let mut harness = imported_from(&tmp, card);
+        harness.state_mut().remover = delete_for_test;
+        assert_eq!(harness.state().library.as_ref().unwrap().photos.len(), 4);
+        pick(&mut harness, "IMG_1868.JPG");
+        finalize(&mut harness, false);
+        assert_eq!(files_in(&tmp.path().join("photos")), ["IMG_1868.JPG"]);
+    }
+
+    /// How long a frame takes with a big shoot open, printed for comparison:
+    /// `cargo test --release --workspace frame_time -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn frame_time_with_a_large_shoot() {
+        const PHOTOS: usize = 2_000;
+        let tmp = tempfile::tempdir().unwrap();
+        let card = tmp.path().join("card");
+        std::fs::create_dir_all(&card).unwrap();
+        for index in 0..PHOTOS {
+            let name = format!("IMG_{index:05}.JPG");
+            std::fs::write(card.join(&name), &name).unwrap();
+        }
+        let mut harness = imported_from(&tmp, card);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !(harness.state().previews_done && all_copied(harness.state())) {
+            assert!(Instant::now() < deadline, "the import took too long");
+            harness.step();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let frames = |harness: &mut Harness<'static, IngotApp>, what: &str| {
+            let mut times: Vec<Duration> = (0..40)
+                .map(|_| {
+                    let started = Instant::now();
+                    harness.step();
+                    started.elapsed()
+                })
+                .collect();
+            times.sort_unstable();
+            println!("{what}: median {:.1?}, worst {:.1?}", times[20], times[39]);
+        };
+        frames(&mut harness, "frame, grid");
+        harness.state_mut().finalize = Some(FinalizeDialog {
+            keep_unflagged: false,
+        });
+        frames(&mut harness, "frame, finalize window");
+        harness.state_mut().finalize = None;
+        // One at a time, as when culling: a key, then the frame that shows it.
+        let mut times: Vec<Duration> = (0..40)
+            .map(|index| {
+                let started = Instant::now();
+                harness.key_press(if index % 2 == 0 { Key::Num3 } else { Key::Num4 });
+                harness.step();
+                started.elapsed()
+            })
+            .collect();
+        times.sort_unstable();
+        println!(
+            "rating one photo: median {:.1?}, worst {:.1?}",
+            times[20], times[39]
+        );
+        let started = Instant::now();
+        let library = harness.state_mut().library.as_mut().unwrap();
+        library.select_all();
+        library.rate(4, false);
+        println!("rating {PHOTOS} photos: {:.1?}", started.elapsed());
+    }
+
+    fn imported_from(tmp: &TempDir, card: PathBuf) -> Harness<'static, IngotApp> {
+        let mut harness = harness(tmp, None);
+        harness.state_mut().form.destination = tmp.path().join("photos").display().to_string();
+        harness.state_mut().choose_source(card);
+        wait_until(&mut harness, "start", |app| app.session.is_some());
+        harness
+    }
+
+    #[test]
+    fn stars_in_compare_run_from_left_to_right() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut harness = imported(&tmp, &tmp.path().join("photos"));
+        harness.state_mut().show_panels = false;
+        harness.key_press(Key::N);
+        for _ in 0..3 {
+            harness.step();
+        }
+        let left_edges = |harness: &Harness<'static, IngotApp>, star: u8| -> Vec<f32> {
+            harness
+                .get_all_by_label(&format!("{star} stars"))
+                .map(|node| node.rect().min.x)
+                .collect()
+        };
+        let (first, last) = (left_edges(&harness, 1), left_edges(&harness, 5));
+        assert_eq!(first.len(), 3);
+        for (first, last) in first.iter().zip(&last) {
+            assert!(first < last, "{first} {last}");
+        }
+    }
+
     #[test]
     fn compare_opens_on_the_selection() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5222,6 +7889,72 @@ mod tests {
         assert_eq!(fit_texture(image, 30).size, [25, 10]);
     }
 
+    fn shoot(harness: &mut Harness<'_, IngotApp>, name: &str) {
+        for _ in 0..20 {
+            harness.step();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let dir = PathBuf::from(std::env::var("INGOT_SHOTS").unwrap());
+        let image = harness.render().unwrap();
+        image.save(dir.join(format!("{name}.png"))).unwrap();
+    }
+
+    /// The screens outside an import, and the smallest window. See `render_views`.
+    #[test]
+    #[ignore = "writes images; needs a GPU"]
+    fn render_views_after_an_import() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("photos");
+        {
+            let mut harness = harness(&tmp, None);
+            harness.state_mut().remover = delete_for_test;
+            harness.state_mut().form.name = "Anna and Tom, wedding".to_string();
+            harness.state_mut().form.destination = dest.display().to_string();
+            harness.state_mut().choose_source(fixture());
+            wait_until(&mut harness, "start", |app| app.session.is_some());
+            pick(&mut harness, "IMG_1800.CR2");
+            wait_until(&mut harness, "the copy", all_copied);
+            harness.state_mut().shut_down();
+        }
+        {
+            let mut harness = reopened(&tmp);
+            wait_until(&mut harness, "previews", |app| app.previews_done);
+            shoot(&mut harness, "reopened");
+            harness.state_mut().finalize = Some(FinalizeDialog {
+                keep_unflagged: false,
+            });
+            shoot(&mut harness, "reopened_finalize");
+            harness.state_mut().finalize = None;
+            finalize_again(&mut harness, true);
+            shoot(&mut harness, "reopened_finalized");
+            harness.state_mut().shut_down();
+        }
+        let mut harness = harness(&tmp, None);
+        shoot(&mut harness, "start");
+        let id = harness.state().imports.entries[0].id;
+        harness.state_mut().open_import(id);
+        wait_until(&mut harness, "the import", |app| app.previews_done);
+        harness.state_mut().open_export();
+        shoot(&mut harness, "export");
+        harness.state_mut().export_form = None;
+        focus_on(&mut harness, "IMG_1939.CR2");
+        harness.set_size(Vec2::new(900.0, 560.0));
+        harness.key_press(Key::D);
+        wait_until(&mut harness, "develop", |app| app.rendered.is_some());
+        harness.state_mut().params.exposure = 1.2;
+        harness.state_mut().params.shadows = 40.0;
+        harness.state_mut().commit_params();
+        shoot(&mut harness, "small_develop");
+        harness.key_press(Key::G);
+        shoot(&mut harness, "small_grid");
+
+        // The fullest the top bar gets, in the smallest window: a running copy.
+        let slow = tempfile::tempdir().unwrap();
+        let mut harness = imported_on_card_at(&slow, &slow.path().join("photos"), 1_000_000);
+        harness.set_size(Vec2::new(900.0, 560.0));
+        shoot(&mut harness, "small_copying");
+    }
+
     /// Renders each view to PNGs for a person to look at:
     /// `INGOT_SHOTS=<dir> cargo test --bin ingot render_views -- --ignored`
     #[test]
@@ -5232,14 +7965,6 @@ mod tests {
         let dest = tmp.path().join("photos");
         let mut harness = harness(&tmp, Some(fixture()));
         harness.state_mut().remover = delete_for_test;
-        let shoot = |harness: &mut Harness<'_, IngotApp>, name: &str| {
-            for _ in 0..30 {
-                harness.step();
-                std::thread::sleep(Duration::from_millis(30));
-            }
-            let image = harness.render().unwrap();
-            image.save(dir.join(format!("{name}.png"))).unwrap();
-        };
         harness.state_mut().form.destination = dest.display().to_string();
         harness.state_mut().form.subfolder = "Wedding".to_string();
         harness.state_mut().form.organize = 2;
@@ -5304,6 +8029,9 @@ mod tests {
             app.finalize_result.is_some()
         });
         shoot(&mut harness, "finalized");
+        harness.state_mut().finalize_result = None;
+        harness.state_mut().show_help = true;
+        shoot(&mut harness, "help");
     }
 
     #[test]

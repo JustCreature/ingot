@@ -2,7 +2,7 @@
 //! not chosen at Finalize.
 //!
 //! This is the one place in Ingot that removes a file from a target, and it is gated
-//! on proof. A file goes only with a [`VerifiedReplica`] saying this import newly wrote
+//! on proof. A file goes only with a [`VerifiedReplica`] saying its import newly wrote
 //! it, only if its hash still matches, and only to the Trash. A file that was already
 //! there, the source, a copy changed since, and anything on Google Drive all stay.
 
@@ -47,6 +47,26 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Compares paths the way a Mac's disk usually does, ignoring case. Where a disk does
+/// tell them apart, this only ever keeps a file too many.
+fn folded(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+/// The copies that photos being kept rely on. The same photo twice on a card shares one
+/// copy, since the second finds an identical file already there. Going by each photo
+/// alone would remove the only copy of the one that was picked.
+fn copies_in_use(replicas: &[VerifiedReplica], is_kept: impl Fn(&Path) -> bool) -> HashSet<String> {
+    replicas
+        .iter()
+        .filter(|replica| is_kept(replica.source()))
+        .filter_map(|replica| match replica.location() {
+            ReplicaLocation::Local(path) => Some(folded(path)),
+            ReplicaLocation::Remote(_) => None,
+        })
+        .collect()
+}
+
 /// Picks the copies of every rejected photo. A "copy" that is really the source, from
 /// importing a folder into itself, or one that was already there, is left out.
 pub fn plan_sweep<'a>(
@@ -64,6 +84,7 @@ pub fn plan_sweep<'a>(
             .collect()
     };
 
+    let in_use = copies_in_use(replicas, |source| !rejected.contains(source));
     let mut plan = SweepPlan::default();
     for replica in replicas {
         if !rejected.contains(replica.source()) {
@@ -72,7 +93,10 @@ pub fn plan_sweep<'a>(
         match replica.location() {
             ReplicaLocation::Remote(_) => plan.left_in_cloud += 1,
             ReplicaLocation::Local(path) => {
-                if replica.newly_written() && !same_file(path, replica.source()) {
+                if replica.newly_written()
+                    && !in_use.contains(&folded(path))
+                    && !same_file(path, replica.source())
+                {
                     plan.to_trash.push(replica);
                 }
             }
@@ -106,18 +130,37 @@ pub fn plan_removal<'a>(
     replicas: &'a [VerifiedReplica],
     keep: &HashSet<PathBuf>,
 ) -> RemovalPlan<'a> {
+    let in_use = copies_in_use(replicas, |source| keep.contains(source));
     let mut plan = RemovalPlan::default();
     for replica in replicas {
         if keep.contains(replica.source()) {
             continue;
         }
         if let ReplicaLocation::Local(path) = replica.location() {
+            if in_use.contains(&folded(path)) {
+                continue;
+            }
             if replica.newly_written() && path != replica.source() {
                 plan.to_trash.push(replica);
             } else {
                 plan.already_there.push(replica);
             }
         }
+    }
+    if !plan.already_there.is_empty() {
+        let going: HashSet<&Path> = plan
+            .to_trash
+            .iter()
+            .filter_map(|replica| match replica.location() {
+                ReplicaLocation::Local(path) => Some(path.as_path()),
+                ReplicaLocation::Remote(_) => None,
+            })
+            .collect();
+        plan.already_there
+            .retain(|replica| match replica.location() {
+                ReplicaLocation::Local(path) => !going.contains(path.as_path()),
+                ReplicaLocation::Remote(_) => true,
+            });
     }
     plan
 }
@@ -208,8 +251,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        CardGate, CopyEngine, Engine, EngineConfig, ImportOptions, LocalTarget, ReplicationReport,
-        Target, TargetId, TargetKind, plan_import,
+        CardGate, CopyEngine, CopyFacts, Engine, EngineConfig, ImportOptions, LocalTarget,
+        ReplicationReport, SavedCopy, Target, TargetId, TargetKind, plan_import, read_proofs,
+        write_proofs,
     };
 
     async fn imported(card: &Path, dest: &Path) -> (Engine, ReplicationReport) {
@@ -312,6 +356,84 @@ mod tests {
 
         assert_eq!(plan.paths(), [dest.join("IMG_2.JPG").as_path()]);
         assert_eq!(plan.already_there.len(), 1);
+    }
+
+    /// The same photo in two folders of a card lands on one file, because the second
+    /// finds an identical copy already there.
+    fn write_card_with_a_photo_twice(card: &Path) -> (PathBuf, PathBuf) {
+        let (first, second) = (card.join("100CANON"), card.join("101CANON"));
+        for dir in [&first, &second] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("IMG_1.JPG"), b"the same photo").unwrap();
+        }
+        (first.join("IMG_1.JPG"), second.join("IMG_1.JPG"))
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_a_kept_photo_also_needs_is_never_planned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (card, dest) = (tmp.path().join("card"), tmp.path().join("dest"));
+        let (first, second) = write_card_with_a_photo_twice(&card);
+        let (engine, report) = imported(&card, &dest).await;
+        assert_eq!(report.verified.len(), 2);
+
+        for (keep, reject) in [(&first, &second), (&second, &first)] {
+            let plan = plan_removal(&report.verified, &HashSet::from([keep.clone()]));
+            assert!(plan.paths().is_empty(), "kept {}", keep.display());
+
+            for asset in engine.scan_response.write().unwrap().assets.values_mut() {
+                let is_reject = asset.files.get_all().iter().any(|(_, path)| path == reject);
+                asset.state = if is_reject {
+                    TriageState::Rejected
+                } else {
+                    TriageState::Accepted
+                };
+            }
+            let plan = plan_sweep(&engine.scan_response, &report.verified).unwrap();
+            assert!(plan.paths().is_empty(), "rejected {}", reject.display());
+        }
+
+        // With neither kept, the one copy goes, once.
+        assert_eq!(
+            plan_removal(&report.verified, &HashSet::new()).paths(),
+            [dest.join("IMG_1.JPG").as_path()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_saved_proof_still_keeps_a_copy_changed_since() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (card, dest) = (tmp.path().join("card"), tmp.path().join("dest"));
+        write_card(&card);
+        let (_engine, report) = imported(&card, &dest).await;
+        let log = tmp.path().join("imports/1.jsonl");
+        let copies: Vec<SavedCopy> = report
+            .verified
+            .iter()
+            .map(|replica| SavedCopy {
+                replica: replica.clone(),
+                facts: CopyFacts::default(),
+            })
+            .collect();
+        write_proofs(&log, &copies).unwrap();
+        for name in ["IMG_1.JPG", "IMG_2.JPG", "IMG_3.JPG"] {
+            fs::write(dest.join(name), b"edited since").unwrap();
+        }
+
+        let saved: Vec<VerifiedReplica> = read_proofs(&log)
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|copy| copy.replica)
+            .collect();
+        let plan = plan_removal(&saved, &HashSet::new());
+        assert_eq!(plan.paths().len(), 3);
+        // Nothing reaches the Trash here, because no file matches its proof.
+        let report = execute_removal(&plan);
+
+        assert!(report.trashed.is_empty());
+        assert_eq!(report.failures.len(), 3);
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 3);
     }
 
     #[tokio::test]

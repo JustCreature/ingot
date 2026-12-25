@@ -13,8 +13,9 @@ use std::{
 
 use cli::{Command as CliCommand, DevelopArgs, ImportArgs, Usage};
 use ingot_core::{
-    DriveConfig, DriveCredentials, DriveTarget, Engine, EngineConfig, ImportHistory, LocalTarget,
-    ReplicationEvent, ReplicationTarget, ScanOptions, Target, TargetId, TargetKind, plan_import,
+    CopyFacts, DriveConfig, DriveCredentials, DriveTarget, Engine, EngineConfig, ImportHistory,
+    LocalTarget, ProofLog, ReplicationEvent, ReplicationTarget, SavedCopy, ScanOptions, Target,
+    TargetId, TargetKind, plan_import,
 };
 
 fn main() -> ExitCode {
@@ -48,6 +49,7 @@ fn run_ui(folder: Option<std::path::PathBuf>) -> AppResult {
             triage: cli::triage_path().ok_or("no app data folder on this system")?,
             history: cli::history_path().ok_or("no app data folder on this system")?,
             imports: cli::imports_path().ok_or("no app data folder on this system")?,
+            settings: cli::settings_path().ok_or("no app data folder on this system")?,
             gdrive: cli::gdrive_credentials_path().ok_or("no app data folder on this system")?,
         },
         folder,
@@ -84,21 +86,26 @@ fn run_gdrive_login() -> AppResult {
 fn run_develop(args: DevelopArgs) -> AppResult {
     let started = Instant::now();
     let image = ingot_develop::develop_file(&args.raw, &args.params)?;
-    let jpeg = ingot_core::preview::compress(turbojpeg::Image {
-        pixels: image.rgb,
-        width: image.width,
-        pitch: image.width * 3,
-        height: image.height,
-        format: turbojpeg::PixelFormat::RGB,
-    })?;
+    let (width, height) = (image.width, image.height);
+    let jpeg = ingot_core::encode_export(
+        turbojpeg::Image {
+            pixels: image.rgb,
+            width,
+            pitch: width * 3,
+            height,
+            format: turbojpeg::PixelFormat::RGB,
+        },
+        &args.raw,
+        ingot_core::ExportOptions::default(),
+    )?;
     let mut file = std::fs::File::create_new(&args.output)
         .map_err(|err| format!("could not create {}: {err}", args.output.display()))?;
     std::io::Write::write_all(&mut file, &jpeg)?;
     println!(
         "{}: {}x{} in {:.2?}",
         args.output.display(),
-        image.width,
-        image.height,
+        width,
+        height,
         started.elapsed()
     );
     Ok(ExitCode::SUCCESS)
@@ -210,6 +217,12 @@ fn run_import(args: ImportArgs) -> AppResult {
         )?));
     }
 
+    // So that finalizing an import in the app leaves alone what this one counts on.
+    let mut log = match cli::new_proofs_path() {
+        Some(path) => Some(ProofLog::open(&path)?),
+        None => None,
+    };
+
     let started = Instant::now();
     let import = engine.start_import(plan, primary, secondaries, history);
     let previews_thread =
@@ -218,7 +231,14 @@ fn run_import(args: ImportArgs) -> AppResult {
     let mut done = 0;
     for event in import.progress.iter() {
         match event {
-            ReplicationEvent::Verified { .. } => {
+            ReplicationEvent::Verified { replica, .. } => {
+                let copy = SavedCopy {
+                    replica,
+                    facts: CopyFacts::default(),
+                };
+                if let Some(Err(err)) = log.as_mut().map(|log| log.add(&copy)) {
+                    eprintln!("could not note a copy: {err}");
+                }
                 done += 1;
                 if done % 25 == 0 || done == total_files * targets {
                     println!(

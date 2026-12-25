@@ -8,11 +8,14 @@ mod drive;
 mod drive_auth;
 mod gate;
 mod local;
+mod proofs;
 
 pub use drive::{DRIVE_ROOT_FOLDER, DriveConfig, DriveTarget};
 pub use drive_auth::{DriveCredentials, drive_login};
 pub use gate::{CardGate, CardPermit};
 pub use local::LocalTarget;
+pub(crate) use local::publish_no_replace;
+pub use proofs::{CopyFacts, ProofLog, SavedCopy, leave_shared, read_proofs, write_proofs};
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -118,7 +121,8 @@ pub enum ReplicaLocation {
 
 /// Proof that `source` is on `target` with a matching hash. Can only be built
 /// through `new`, which rejects mismatched hashes, and `new` is only reachable
-/// from this module and its target implementations.
+/// from this module and its target implementations. `proofs` saves one and reads it
+/// back.
 #[derive(Clone, Debug)]
 pub struct VerifiedReplica {
     source: PathBuf,
@@ -126,6 +130,7 @@ pub struct VerifiedReplica {
     location: ReplicaLocation,
     size: u64,
     newly_written: bool,
+    verified_at: SystemTime,
     hash: blake3::Hash,
 }
 
@@ -151,6 +156,7 @@ impl VerifiedReplica {
             location,
             size,
             newly_written,
+            verified_at: SystemTime::now(),
             hash: expected,
         })
     }
@@ -166,6 +172,14 @@ impl VerifiedReplica {
     /// Where the verified copy lives on the target.
     pub fn location(&self) -> &ReplicaLocation {
         &self.location
+    }
+
+    /// The copy's path, if it is on a disk.
+    pub fn local_path(&self) -> Option<&Path> {
+        match &self.location {
+            ReplicaLocation::Local(path) => Some(path),
+            ReplicaLocation::Remote(_) => None,
+        }
     }
 
     pub fn size(&self) -> u64 {

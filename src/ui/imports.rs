@@ -16,6 +16,12 @@ pub struct ImportEntry {
     /// Photos seen while it was open, or kept once finalized.
     pub photos: usize,
     pub finalized: bool,
+    /// Where the second copy went. Finalize also works after a restart, and needs it.
+    #[serde(default)]
+    pub second_copy: Option<PathBuf>,
+    /// What Finalize keeps is to go to Google Drive.
+    #[serde(default)]
+    pub gdrive: bool,
 }
 
 pub struct ImportLog {
@@ -25,13 +31,24 @@ pub struct ImportLog {
 
 impl ImportLog {
     /// A missing or damaged file means an empty list: this is a convenience, and must
-    /// never stop an import.
+    /// never stop an import. A damaged one is set aside, because the next save would
+    /// otherwise replace it.
     pub fn open(path: PathBuf) -> Self {
-        let entries = fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        let entries = match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| {
+                let _ = fs::rename(&path, path.with_extension("damaged.json"));
+                vec![]
+            }),
+            Err(_) => vec![],
+        };
         ImportLog { path, entries }
+    }
+
+    /// Where the proofs of an import's copies are kept.
+    pub fn proofs_path(&self, id: u64) -> PathBuf {
+        self.path
+            .with_file_name("imports")
+            .join(format!("{id}.jsonl"))
     }
 
     fn save(&self) -> io::Result<()> {
@@ -64,7 +81,7 @@ impl ImportLog {
     }
 }
 
-fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
+pub fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -85,6 +102,8 @@ mod tests {
             destination: "/photos".into(),
             photos: 3,
             finalized: false,
+            second_copy: None,
+            gdrive: false,
         }
     }
 
@@ -111,6 +130,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("imports.json");
         fs::write(&path, "not json").unwrap();
-        assert!(ImportLog::open(path).entries.is_empty());
+        let mut log = ImportLog::open(path);
+        assert!(log.entries.is_empty());
+        // The next save must not be what finally loses the old list.
+        log.add(entry(1)).unwrap();
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("imports.damaged.json")).unwrap(),
+            "not json"
+        );
     }
 }

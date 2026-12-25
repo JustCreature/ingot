@@ -17,6 +17,16 @@ serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
 turbojpeg = "1.5.1"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+] }
+
 [workspace]
 resolver = "2"
 members = ["crates/ingot_core", "crates/ingot_develop"]
@@ -25,3 +35,11 @@ members = ["crates/ingot_core", "crates/ingot_develop"]
 egui_kittest = { version = "0.37.0", features = ["wgpu"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 tempfile = "3.27.0"
+
+# Developing a 26 MP photo takes half a minute unoptimized, which made the tests slow and
+# the app unusable in a debug build. Overflow checks and debug assertions stay on.
+[profile.dev.package.ingot_develop]
+opt-level = 2
+
+[profile.dev.package.rawler]
+opt-level = 2

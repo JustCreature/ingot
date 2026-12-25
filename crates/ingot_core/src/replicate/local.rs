@@ -89,7 +89,7 @@ fn write_temp(tmp: &Path, bytes: &[u8], modified: Option<SystemTime>) -> io::Res
 /// fails atomically on an existing name, even against other processes, while a
 /// rename would silently replace it. Filesystems without hard links, such as
 /// exFAT, fall back to a check followed by a rename.
-fn publish_no_replace(tmp: &Path, dst: &Path) -> io::Result<bool> {
+pub(crate) fn publish_no_replace(tmp: &Path, dst: &Path) -> io::Result<bool> {
     match fs::hard_link(tmp, dst) {
         Ok(()) => {
             fs::remove_file(tmp)?;
